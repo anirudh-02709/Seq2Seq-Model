@@ -1,0 +1,38 @@
+{
+  "test": {
+    "name": "Legacy test.jsonl",
+    "total": 45,
+    "ex": 10,
+    "ex_rate": 0.2222222222222222,
+    "em": 7,
+    "em_rate": 0.15555555555555556,
+    "syn": 45,
+    "syn_rate": 1.0,
+    "sch": 45,
+    "sch_rate": 1.0
+  },
+  "benchmark": {
+    "name": "Legacy benchmark_eval.jsonl",
+    "total": 80,
+    "ex": 12,
+    "ex_rate": 0.15,
+    "em": 12,
+    "em_rate": 0.15,
+    "syn": 80,
+    "syn_rate": 1.0,
+    "sch": 80,
+    "sch_rate": 1.0
+  },
+  "phase3_test": {
+    "name": "Phase 3 phase3_test.jsonl",
+    "total": 300,
+    "ex": 153,
+    "ex_rate": 0.51,
+    "em": 144,
+    "em_rate": 0.48,
+    "syn": 300,
+    "syn_rate": 1.0,
+    "sch": 300,
+    "sch_rate": 1.0
+  }
+}

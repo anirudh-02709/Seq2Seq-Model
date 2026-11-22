@@ -43,6 +43,7 @@ class Decoder(nn.Module):
         dropout: float = 0.0,
         attention: Optional[BahdanauAttention] = None,
         vocab: Optional[Vocabulary] = None,
+        num_layers: int = 2,
     ) -> None:
         """
         Initializes the Decoder.
@@ -54,9 +55,10 @@ class Decoder(nn.Module):
             attention_dim: Dimensionality for internal attention projection (default: hidden_dim).
             enc_hidden_dim: Dimensionality of encoder outputs (default: hidden_dim).
             pad_idx: Index of PAD token in target vocabulary. If None, derived from `vocab` or PAD_IDX.
-            dropout: Dropout probability applied to embeddings and combined context. Default: 0.0.
+            dropout: Dropout probability applied to embeddings, stacked GRU layers, and context. Default: 0.0.
             attention: Optional pre-instantiated BahdanauAttention instance.
             vocab: Optional target Vocabulary object to obtain output_dim and pad_idx automatically.
+            num_layers: Number of stacked GRU layers (default: 2).
         """
         super().__init__()
 
@@ -82,6 +84,9 @@ class Decoder(nn.Module):
         if not (0.0 <= dropout <= 1.0):
             raise ValueError(f"dropout must be between 0.0 and 1.0, got {dropout}.")
 
+        if not isinstance(num_layers, int) or isinstance(num_layers, bool) or num_layers < 1:
+            raise ValueError(f"num_layers must be a positive integer, got {num_layers}.")
+
         if pad_idx is None:
             pad_idx = PAD_IDX
 
@@ -92,6 +97,7 @@ class Decoder(nn.Module):
         self.attention_dim = attention_dim if attention_dim is not None else hidden_dim
         self.pad_idx = pad_idx
         self.dropout_p = dropout
+        self.num_layers = num_layers
 
         # 1. Target embedding layer
         self.embedding = nn.Embedding(
@@ -102,13 +108,15 @@ class Decoder(nn.Module):
 
         self.dropout = nn.Dropout(p=dropout)
 
-        # 2. GRU layer (unidirectional, batch_first)
+        # 2. Stacked GRU layer (unidirectional, batch_first)
+        gru_dropout = dropout if self.num_layers > 1 else 0.0
         self.gru = nn.GRU(
             input_size=self.embedding_dim,
             hidden_size=self.hidden_dim,
-            num_layers=1,
+            num_layers=self.num_layers,
             batch_first=True,
             bidirectional=False,
+            dropout=gru_dropout,
         )
 
         # 3. Existing BahdanauAttention component
@@ -180,16 +188,21 @@ class Decoder(nn.Module):
             raise TypeError(f"Expected 'hidden' to be a torch.Tensor, got {type(hidden)}.")
 
         if hidden.dim() == 2:
+            if self.num_layers != 1:
+                raise ValueError(
+                    f"Expected 3D 'hidden' of shape ({self.num_layers}, batch_size, hidden_dim) "
+                    f"for num_layers={self.num_layers}, got 2D shape {tuple(hidden.shape)}."
+                )
             hidden = hidden.unsqueeze(0)
         elif hidden.dim() == 3:
-            if hidden.size(0) != 1:
+            if hidden.size(0) != self.num_layers:
                 raise ValueError(
-                    f"Expected 'hidden' to have shape (1, batch_size, hidden_dim), "
+                    f"Expected 'hidden' to have shape ({self.num_layers}, batch_size, hidden_dim), "
                     f"got {tuple(hidden.shape)}."
                 )
         else:
             raise ValueError(
-                f"Expected 'hidden' to have shape (1, batch_size, hidden_dim) or (batch_size, hidden_dim), "
+                f"Expected 'hidden' to have shape ({self.num_layers}, batch_size, hidden_dim) or (batch_size, hidden_dim), "
                 f"got {tuple(hidden.shape)}."
             )
 

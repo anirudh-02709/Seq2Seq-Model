@@ -1,5 +1,5 @@
 """
-Standalone Inference Pipeline for NL2SQL Attention-Based Seq2Seq Model (Milestone 4, Task 4.1).
+Standalone Inference Pipeline for NL2SQL Attention-Based Seq2Seq Model.
 
 This module provides a clean, production-grade standalone inference interface
 for the trained Seq2Seq model. It loads the model, configuration, and vocabulary
@@ -10,7 +10,7 @@ and database schema representations, and generates SQL queries without gradients
 from __future__ import annotations
 
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, List, Optional, Tuple, Union
 
@@ -28,7 +28,9 @@ from src.data.tokenizer import (
     EOS_IDX,
     PAD_IDX,
     UNK_IDX,
+    LiteralSlotExtractor,
     NL2SQLTokenizer,
+    rehydrate_slots,
 )
 from src.data.vocabulary import Vocabulary
 from src.inference.constrained_decoder import (
@@ -37,6 +39,7 @@ from src.inference.constrained_decoder import (
 )
 from src.models.seq2seq import Seq2Seq
 from src.training.trainer import Trainer
+from src.validation.scope_gate import QueryScopeGate
 from src.validation.validator import SQLValidator
 
 VALID_DECODING_MODES: tuple[str, str] = ("schema_aware", "greedy")
@@ -66,6 +69,20 @@ class InferenceResult:
     candidates_examined: int = 1
     candidates_rejected: int = 0
     decoding_latency_ms: Optional[float] = None
+    slot_map: dict[str, str] = field(default_factory=dict)
+    masked_question: Optional[str] = None
+    rejection_reason: Optional[str] = None
+    rejection_code: Optional[str] = None
+
+    @property
+    def predicted_sql(self) -> str:
+        """Alias for ``sql`` returning empty string when rejected."""
+        return self.sql
+
+    @property
+    def is_rejected(self) -> bool:
+        """True if the query was rejected prior to execution by QueryScopeGate."""
+        return self.rejection_code is not None or bool(self.rejection_reason)
 
 
 class NL2SQLInferencePipeline:
@@ -98,7 +115,12 @@ class NL2SQLInferencePipeline:
         checkpoint_info: Optional[dict[str, Any]] = None,
         decoding_mode: str = "schema_aware",
         beam_width: int = 5,
-        length_penalty_alpha: float = 0.0,
+        length_penalty_alpha: float = 0.6,
+        enable_slot_filling: Optional[bool] = None,
+        slot_extractor: Optional[LiteralSlotExtractor] = None,
+        enable_scope_gate: bool = True,
+        allow_joins_and_aggregations: bool = True,
+        scope_gate: Optional[QueryScopeGate] = None,
     ) -> None:
         """
         Initializes the inference pipeline with restored components.
@@ -114,7 +136,15 @@ class NL2SQLInferencePipeline:
             checkpoint_info: Optional metadata from the checkpoint.
             decoding_mode: Decoding strategy ('schema_aware' or 'greedy'). Defaults to 'schema_aware'.
             beam_width: Candidate beam width for 'schema_aware' decoding (default: 5).
-            length_penalty_alpha: Optional beam length-normalization exponent alpha (default: 0.0).
+            length_penalty_alpha: Optional beam length-normalization exponent alpha (default: 0.6).
+            enable_slot_filling: Whether to extract literal slots and re-hydrate SQL.
+                Defaults to auto-detecting slot placeholder tokens in both vocabularies
+                (disabled cleanly for legacy checkpoints without ``<NUM_0>`` / ``<STR_0>``).
+            slot_extractor: Optional custom :class:`LiteralSlotExtractor` instance.
+            enable_scope_gate: Whether to run :class:`QueryScopeGate` pre-inference checks.
+            allow_joins_and_aggregations: Whether to allow JOIN/GROUP BY/aggregation
+                questions through the scope gate.
+            scope_gate: Optional custom :class:`QueryScopeGate` instance.
         """
         if not isinstance(model, Seq2Seq):
             raise TypeError(f"Expected model to be an instance of Seq2Seq, got {type(model)}.")
@@ -180,18 +210,49 @@ class NL2SQLInferencePipeline:
             tokenizer=self.tokenizer,
             device=self.device,
         )
+        self.enable_slot_filling: Optional[bool] = enable_slot_filling
+        self.slot_extractor: LiteralSlotExtractor = (
+            slot_extractor if slot_extractor is not None else LiteralSlotExtractor()
+        )
+        self.enable_scope_gate: bool = bool(enable_scope_gate)
+        self.allow_joins_and_aggregations: bool = bool(allow_joins_and_aggregations)
+        self.scope_gate: QueryScopeGate = (
+            scope_gate
+            if scope_gate is not None
+            else QueryScopeGate(
+                schema=self.default_schema,
+                allow_joins_and_aggregations=self.allow_joins_and_aggregations,
+                slot_extractor=self.slot_extractor,
+            )
+        )
         self.last_decoding_result: Optional[ConstrainedDecodingResult] = None
         self._validator_cache: dict[str, SQLValidator] = {}
+
+    def _supports_slot_filling(self) -> bool:
+        """Returns True when slot anonymization/re-hydration should run for this model."""
+        if self.enable_slot_filling is False:
+            return False
+        has_slots_in_vocab = (
+            "<NUM_0>" in self.src_vocab
+            and "<STR_0>" in self.src_vocab
+            and "<NUM_0>" in self.tgt_vocab
+            and "<STR_0>" in self.tgt_vocab
+        )
+        if self.enable_slot_filling is True:
+            return True
+        return has_slots_in_vocab
 
     @classmethod
     def from_checkpoint(
         cls,
-        checkpoint_path: Union[str, Path] = "checkpoints/candidates/phase2_clean_best.pt",
+        checkpoint_path: Union[str, Path] = "checkpoints/candidates/phase3_best.pt",
         device: Optional[Union[torch.device, str]] = None,
         default_schema: Optional[str] = None,
         decoding_mode: str = "schema_aware",
         beam_width: int = 5,
-        length_penalty_alpha: float = 0.0,
+        length_penalty_alpha: float = 0.6,
+        enable_scope_gate: bool = True,
+        allow_joins_and_aggregations: bool = True,
     ) -> NL2SQLInferencePipeline:
         """
         Loads the trained model and all required artifacts from a checkpoint file.
@@ -249,12 +310,15 @@ class NL2SQLInferencePipeline:
             decoding_mode=decoding_mode,
             beam_width=beam_width,
             length_penalty_alpha=length_penalty_alpha,
+            enable_scope_gate=enable_scope_gate,
+            allow_joins_and_aggregations=allow_joins_and_aggregations,
         )
 
     def _prepare_inputs(
         self,
         question: str,
         schema: Optional[str] = None,
+        encoded_question: Optional[str] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, list[str], str, str]:
         """
         Validates, combines, tokenizes, and formats question and schema inputs.
@@ -262,6 +326,8 @@ class NL2SQLInferencePipeline:
         Args:
             question: Natural language question string.
             schema: Database schema string (or None to use default_schema).
+            encoded_question: Optional pre-masked question string to tokenize
+                instead of ``question`` (used during slot-filling inference).
 
         Returns:
             Tuple of (src_tensor, src_lengths, src_tokens, resolved_schema, cleaned_question).
@@ -283,8 +349,14 @@ class NL2SQLInferencePipeline:
             if not resolved_schema:
                 raise ValueError("Database schema cannot be empty or contain only whitespace.")
 
+        question_for_encoder = (
+            encoded_question.strip() if encoded_question is not None else cleaned_question
+        )
+
         # Tokenize encoder record: schema + <SEP> + question
-        src_tokens = self.tokenizer.tokenize_encoder_record(resolved_schema, cleaned_question)
+        src_tokens = self.tokenizer.tokenize_encoder_record(
+            resolved_schema, question_for_encoder
+        )
         if not src_tokens:
             raise ValueError("Tokenization produced empty sequence for input question and schema.")
 
@@ -332,6 +404,8 @@ class NL2SQLInferencePipeline:
         decoding_mode: Optional[str] = None,
         beam_width: Optional[int] = None,
         length_penalty_alpha: Optional[float] = None,
+        enable_scope_gate: Optional[bool] = None,
+        allow_joins_and_aggregations: Optional[bool] = None,
     ) -> str:
         """
         Generates an SQL query string from a natural language question and database schema.
@@ -343,9 +417,11 @@ class NL2SQLInferencePipeline:
             decoding_mode: Optional override ('schema_aware' or 'greedy').
             beam_width: Optional override for schema-aware beam width.
             length_penalty_alpha: Optional override for beam length-normalization alpha.
+            enable_scope_gate: Optional override for QueryScopeGate enforcement.
+            allow_joins_and_aggregations: Optional override permitting JOIN/GROUP BY/aggregates.
 
         Returns:
-            Generated SQL query string.
+            Generated SQL query string (empty string if rejected by scope gate).
         """
         return self.predict(
             question=question,
@@ -354,6 +430,8 @@ class NL2SQLInferencePipeline:
             decoding_mode=decoding_mode,
             beam_width=beam_width,
             length_penalty_alpha=length_penalty_alpha,
+            enable_scope_gate=enable_scope_gate,
+            allow_joins_and_aggregations=allow_joins_and_aggregations,
         ).sql
 
     def generate_greedy(
@@ -378,6 +456,8 @@ class NL2SQLInferencePipeline:
         decoding_mode: Optional[str] = None,
         beam_width: Optional[int] = None,
         length_penalty_alpha: Optional[float] = None,
+        enable_scope_gate: Optional[bool] = None,
+        allow_joins_and_aggregations: Optional[bool] = None,
     ) -> InferenceResult:
         """
         Generates SQL and returns detailed diagnostic and schema-validation metadata.
@@ -389,10 +469,12 @@ class NL2SQLInferencePipeline:
             decoding_mode: Optional override ('schema_aware' or 'greedy').
             beam_width: Optional override for schema-aware beam width.
             length_penalty_alpha: Optional override for beam length-normalization alpha.
+            enable_scope_gate: Optional override for pre-inference QueryScopeGate checks.
+            allow_joins_and_aggregations: Optional override allowing JOIN/GROUP BY/aggregates.
 
         Returns:
             InferenceResult dataclass containing SQL, tokens, UNK counts, syntax validity,
-            and schema-aware candidate diagnostics.
+            schema-aware candidate diagnostics, and scope-gate rejection metadata if blocked.
         """
         if not isinstance(max_length, int) or max_length <= 0:
             raise ValueError(f"max_length must be a positive integer, got {max_length}.")
@@ -402,8 +484,69 @@ class NL2SQLInferencePipeline:
             raise ValueError(f"length_penalty_alpha must be non-negative, got {active_alpha}.")
 
         active_mode, active_beam = self._resolve_decoding_params(decoding_mode, beam_width)
+
+        if not isinstance(question, str):
+            raise TypeError(f"Question must be a string, got {type(question).__name__}.")
+        raw_cleaned_question = question.strip()
+        if not raw_cleaned_question:
+            raise ValueError("Question cannot be empty or contain only whitespace.")
+
+        if schema is None:
+            resolved_schema = self.default_schema
+        else:
+            if not isinstance(schema, str):
+                raise TypeError(f"Schema must be a string, got {type(schema).__name__}.")
+            resolved_schema = schema.strip()
+            if not resolved_schema:
+                raise ValueError("Database schema cannot be empty or contain only whitespace.")
+
+        gate_enabled = self.enable_scope_gate if enable_scope_gate is None else bool(enable_scope_gate)
+        if gate_enabled:
+            gate_t0 = time.perf_counter()
+            gate_res = self.scope_gate.analyze(
+                question=raw_cleaned_question,
+                schema=resolved_schema,
+                allow_joins_and_aggregations=allow_joins_and_aggregations,
+            )
+            if not gate_res.allowed:
+                self.last_decoding_result = None
+                return InferenceResult(
+                    sql="",
+                    tokens=[],
+                    source_tokens=[],
+                    source_unk_count=0,
+                    target_unk_count=0,
+                    is_valid_sql=False,
+                    syntax_error=gate_res.rejection_reason,
+                    generated_token_ids=[],
+                    question=raw_cleaned_question,
+                    schema=resolved_schema,
+                    decoding_mode=active_mode,
+                    beam_width=active_beam if active_mode == "schema_aware" else 1,
+                    is_schema_valid=False,
+                    no_valid_candidate=True,
+                    fallback_used=False,
+                    validation_error=gate_res.rejection_reason,
+                    candidates_examined=0,
+                    candidates_rejected=0,
+                    decoding_latency_ms=round((time.perf_counter() - gate_t0) * 1000.0, 3),
+                    slot_map={},
+                    masked_question=None,
+                    rejection_reason=gate_res.rejection_reason,
+                    rejection_code=gate_res.rejection_code,
+                )
+
+        slot_map: dict[str, str] = {}
+        masked_question: Optional[str] = None
+        if self._supports_slot_filling():
+            masked_question, slot_map = self.slot_extractor.extract_slots(raw_cleaned_question)
+
         src_tensor, src_lengths, src_tokens, resolved_schema, cleaned_question = (
-            self._prepare_inputs(question, schema)
+            self._prepare_inputs(
+                raw_cleaned_question,
+                resolved_schema,
+                encoded_question=masked_question,
+            )
         )
         src_unk_count = sum(1 for tid in src_tensor[0].tolist() if tid == UNK_IDX)
 
@@ -415,9 +558,10 @@ class NL2SQLInferencePipeline:
                 beam_width=active_beam,
                 max_length=max_length,
                 length_penalty_alpha=active_alpha,
+                slot_map=slot_map,
             )
             self.last_decoding_result = dec_res
-            pred_sql = dec_res.selected_sql
+            pred_sql = rehydrate_slots(dec_res.selected_sql, slot_map)
             pred_tokens = dec_res.selected_tokens
             filtered_ids = dec_res.selected_token_ids
             tgt_unk_count = sum(1 for tid in filtered_ids if tid == UNK_IDX)
@@ -442,6 +586,8 @@ class NL2SQLInferencePipeline:
                 candidates_examined=dec_res.candidates_examined,
                 candidates_rejected=dec_res.candidates_rejected,
                 decoding_latency_ms=dec_res.latency_ms,
+                slot_map=slot_map,
+                masked_question=masked_question,
             )
 
         # Original greedy autoregressive baseline path
@@ -465,7 +611,8 @@ class NL2SQLInferencePipeline:
 
         tgt_unk_count = sum(1 for tid in filtered_ids if tid == UNK_IDX)
         pred_tokens = self.tgt_vocab.to_tokens(filtered_ids)
-        pred_sql = self.tokenizer.detokenize_sql(pred_tokens).strip()
+        raw_pred_sql = self.tokenizer.detokenize_sql(pred_tokens).strip()
+        pred_sql = rehydrate_slots(raw_pred_sql, slot_map)
         is_valid_sql, syntax_error = self._check_mysql_syntax(pred_sql)
 
         if resolved_schema not in self._validator_cache:
@@ -494,6 +641,8 @@ class NL2SQLInferencePipeline:
             candidates_examined=1,
             candidates_rejected=0 if val_res.is_valid else 1,
             decoding_latency_ms=latency_ms,
+            slot_map=slot_map,
+            masked_question=masked_question,
         )
 
     def batch_generate_sql(
@@ -553,7 +702,7 @@ Seq2SeqInference = NL2SQLInferencePipeline
 
 
 def load_inference_pipeline(
-    checkpoint_path: Union[str, Path] = "checkpoints/candidates/phase2_clean_best.pt",
+    checkpoint_path: Union[str, Path] = "checkpoints/candidates/phase3_best.pt",
     device: Optional[Union[torch.device, str]] = None,
     default_schema: Optional[str] = None,
     decoding_mode: str = "schema_aware",

@@ -5,6 +5,7 @@
 
 # Python cache and byte-compiled files
 __pycache__/
+*.pyc
 *.py[cod]
 *$py.class
 *.so
@@ -13,19 +14,26 @@ __pycache__/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
+.coverage
+htmlcov/
 
 # Virtual environments
 venv/
 .venv/
+env/
+.env/
 
 # Node / frontend dependencies and build outputs
 node_modules/
 dist/
 frontend/dist/
+frontend/node_modules/
 
-# Scratch, logs, and OS files
+# Scratch, logs, outputs, and temporary OS files
 scratch/
+tmp/
 *.log
+output.txt
 scratch_*.py
 .DS_Store
 Thumbs.db

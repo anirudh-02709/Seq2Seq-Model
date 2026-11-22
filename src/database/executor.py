@@ -1,5 +1,5 @@
 """
-SQL Query Execution Layer for NL2SQL Project (Milestone 4, Task 4.4).
+SQL Query Execution Layer for NL2SQL Project.
 
 Provides safe, isolated, and audited execution of model-generated SQL queries against MySQL.
 Strictly requires:

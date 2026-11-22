@@ -1,5 +1,5 @@
 """
-Database Schema Inspection Module for NL2SQL Project (Milestone 4, Task 4.2).
+Database Schema Inspection Module for NL2SQL Project.
 
 Inspects MySQL metadata using INFORMATION_SCHEMA to retrieve database tables,
 columns, data types, primary keys, and foreign keys.

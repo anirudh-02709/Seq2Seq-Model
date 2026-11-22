@@ -1,5 +1,12 @@
-import React, { useState } from 'react';
+import React, { useState, useMemo } from 'react';
 import { SchemaResponse } from '../../types/api';
+import {
+  DatabaseIcon,
+  SearchIcon,
+  TableIcon,
+  ChevronDownIcon,
+  ChevronRightIcon,
+} from '../Icons/Icons';
 
 interface SchemaExplorerProps {
   schema: SchemaResponse | null;
@@ -16,51 +23,97 @@ export const SchemaExplorer: React.FC<SchemaExplorerProps> = ({
   onRetry,
   onSelectTable,
 }) => {
-  // Keep track of expanded tables
+  // Track expanded tables (default all to true/expanded)
   const [expandedTables, setExpandedTables] = useState<Record<string, boolean>>({});
+  // Search filter
+  const [searchFilter, setSearchFilter] = useState('');
 
   const toggleTable = (tableName: string) => {
     setExpandedTables((prev) => ({
       ...prev,
-      [tableName]: prev[tableName] === undefined ? false : !prev[tableName],
+      [tableName]: prev[tableName] === false ? true : false,
     }));
     onSelectTable?.(tableName);
   };
 
   const isTableExpanded = (tableName: string) => {
-    // Default to true (expanded) if unset
+    // Default to true (expanded) unless explicitly set to false
     return expandedTables[tableName] !== false;
   };
 
+  // Filtered tables based on search
+  const filteredTables = useMemo(() => {
+    if (!schema?.tables) return [];
+    const query = searchFilter.trim().toLowerCase();
+    if (!query) return Object.entries(schema.tables);
+
+    return Object.entries(schema.tables).filter(([tableName, table]) => {
+      if (tableName.toLowerCase().includes(query)) return true;
+      return table.columns.some((col) => col.name.toLowerCase().includes(query));
+    });
+  }, [schema, searchFilter]);
+
   return (
     <aside className="sidebar-panel" data-testid="schema-explorer">
-      <div className="sidebar-header">
-        <div className="sidebar-title">
-          <span>🗄️</span>
-          <span>Database Schema</span>
+      {/* Top Section: DB Badge & Search */}
+      <div className="sidebar-top-section">
+        <div className="sidebar-header">
+          <div className="sidebar-title">
+            <DatabaseIcon size={16} />
+            <span>Database</span>
+          </div>
+          {schema && (
+            <span className="schema-badge" title="Active Database">
+              {schema.database_name}
+            </span>
+          )}
         </div>
-        {schema && (
-          <span className="schema-badge" title="Active Inspected Database">
-            {schema.database_name}
-          </span>
+
+        {/* Schema Search Filter */}
+        {schema && Object.keys(schema.tables).length > 0 && (
+          <div className="sidebar-search-box">
+            <span className="sidebar-search-icon">
+              <SearchIcon size={14} />
+            </span>
+            <input
+              type="text"
+              className="sidebar-search-input"
+              placeholder="Search tables or columns"
+              value={searchFilter}
+              onChange={(e) => setSearchFilter(e.target.value)}
+              aria-label="Search tables or columns"
+            />
+            {searchFilter && (
+              <button
+                type="button"
+                className="sidebar-search-clear"
+                onClick={() => setSearchFilter('')}
+                title="Clear filter"
+                aria-label="Clear filter"
+              >
+                ✕
+              </button>
+            )}
+          </div>
         )}
       </div>
 
-      <div className="sidebar-content">
+      {/* Independently Scrollable Table List */}
+      <div className="sidebar-content scrollbar-thin">
         {isLoading && (
           <div className="empty-state">
-            <div className="spinner" style={{ width: 24, height: 24 }} />
+            <div className="spinner sidebar-spinner" />
             <span>Inspecting database schema...</span>
           </div>
         )}
 
         {error && (
-          <div className="banner banner-error" style={{ flexDirection: 'column', gap: 8 }}>
-            <div style={{ fontWeight: 600 }}>Schema Inspection Failed</div>
-            <div style={{ fontSize: '0.8rem' }}>{error}</div>
+          <div className="banner banner-error sidebar-error-banner">
+            <div className="error-title">Schema Inspection Failed</div>
+            <div className="error-detail">{error}</div>
             <button
+              type="button"
               className="icon-button"
-              style={{ alignSelf: 'flex-start', marginTop: 4 }}
               onClick={onRetry}
             >
               🔄 Retry Inspection
@@ -70,103 +123,75 @@ export const SchemaExplorer: React.FC<SchemaExplorerProps> = ({
 
         {!isLoading && !error && (!schema || Object.keys(schema.tables).length === 0) && (
           <div className="empty-state">
-            <span className="empty-icon">📂</span>
+            <TableIcon size={28} />
             <span>No tables found in database.</span>
-            <button className="icon-button" onClick={onRetry}>
-              🔄 Refresh
+            <button type="button" className="icon-button" onClick={onRetry}>
+              Refresh
             </button>
           </div>
         )}
 
-        {!isLoading && schema && Object.keys(schema.tables).length > 0 && (
+        {!isLoading && schema && filteredTables.length === 0 && searchFilter && (
+          <div className="empty-state">
+            <SearchIcon size={24} />
+            <span>No matching tables or columns</span>
+          </div>
+        )}
+
+        {!isLoading && schema && filteredTables.length > 0 && (
           <>
-            <div
-              style={{
-                fontSize: '0.75rem',
-                color: 'var(--text-muted)',
-                display: 'flex',
-                justifyContent: 'space-between',
-              }}
-            >
+            <div className="sidebar-stats-row">
               <span>{schema.table_count} Tables</span>
-              <span>{schema.foreign_key_count} Foreign Keys</span>
             </div>
 
-            {Object.entries(schema.tables).map(([tableName, table]) => {
-              const expanded = isTableExpanded(tableName);
+            <div className="sidebar-divider" />
 
-              return (
-                <div key={tableName} className="table-card" data-testid={`table-card-${tableName}`}>
-                  <button
-                    className="table-header-btn"
-                    onClick={() => toggleTable(tableName)}
-                    aria-expanded={expanded}
-                  >
-                    <div className="table-name-wrapper">
-                      <span style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>
-                        {expanded ? '▼' : '▶'}
-                      </span>
-                      <span>{tableName}</span>
-                    </div>
-                    <span
-                      style={{
-                        fontSize: '0.72rem',
-                        color: 'var(--text-muted)',
-                        fontWeight: 400,
-                      }}
+            <div className="sidebar-tables-stack">
+              {filteredTables.map(([tableName, table]) => {
+                const expanded = isTableExpanded(tableName);
+
+                return (
+                  <div key={tableName} className="table-card" data-testid={`table-card-${tableName}`}>
+                    <button
+                      type="button"
+                      className="table-header-btn"
+                      onClick={() => toggleTable(tableName)}
+                      aria-expanded={expanded}
                     >
-                      {table.columns.length} cols
-                    </span>
-                  </button>
+                      <div className="table-name-wrapper">
+                        {expanded ? <ChevronDownIcon size={12} /> : <ChevronRightIcon size={12} />}
+                        <span className="table-name-text">{tableName}</span>
+                      </div>
+                      <span className="table-meta-badge">
+                        {table.columns.length} columns
+                      </span>
+                    </button>
 
-                  {expanded && (
-                    <div className="table-columns-list">
-                      {table.columns.map((col) => (
-                        <div
-                          key={col.name}
-                          className="column-row"
-                          title={`${col.column_type} ${col.is_nullable ? 'NULL' : 'NOT NULL'}`}
-                        >
-                          <div className="column-name">
-                            {col.is_primary_key && (
-                              <span className="pk-indicator" title="Primary Key">
-                                PK
-                              </span>
-                            )}
-                            {table.foreign_keys.some((fk) => fk.column_name === col.name) && (
-                              <span className="fk-indicator" title="Foreign Key">
-                                FK
-                              </span>
-                            )}
-                            <span>{col.name}</span>
-                          </div>
-                          <span className="column-type">{col.column_type}</span>
-                        </div>
-                      ))}
-
-                      {/* Foreign Keys Details if present */}
-                      {table.foreign_keys.length > 0 && (
-                        <div
-                          style={{
-                            marginTop: 6,
-                            paddingTop: 6,
-                            borderTop: '1px dashed var(--border-subtle)',
-                            fontSize: '0.7rem',
-                            color: 'var(--text-dim)',
-                          }}
-                        >
-                          {table.foreign_keys.map((fk) => (
-                            <div key={fk.constraint_name} style={{ margin: '2px 0' }}>
-                              🔗 {fk.column_name} → {fk.referenced_table}({fk.referenced_column})
+                    {expanded && (
+                      <div className="table-columns-list">
+                        {table.columns.map((col) => (
+                          <div
+                            key={col.name}
+                            className="column-row"
+                            title={`${col.column_type} ${col.is_nullable ? 'NULL' : 'NOT NULL'}`}
+                          >
+                            <div className="column-name">
+                              <span>{col.name}</span>
+                              {col.is_primary_key && (
+                                <span className="pk-indicator" title="Primary Key">
+                                  PK
+                                </span>
+                              )}
                             </div>
-                          ))}
-                        </div>
-                      )}
-                    </div>
-                  )}
-                </div>
-              );
-            })}
+                            <span className="column-type">{col.column_type}</span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
           </>
         )}
       </div>

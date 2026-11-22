@@ -50,6 +50,7 @@ export interface TableInfo {
   columns: ColumnInfo[];
   primary_keys: string[];
   foreign_keys: ForeignKeyInfo[];
+  row_count?: number;
 }
 
 export interface SchemaResponse {
@@ -75,6 +76,9 @@ export interface AstDetails {
   has_subqueries?: boolean;
   has_locks?: boolean;
   has_into?: boolean;
+  rejection_code?: string | null;
+  rejection_reason?: string | null;
+  slot_map?: Record<string, string>;
   [key: string]: any;
 }
 
@@ -113,6 +117,10 @@ export interface GenerateResponse {
   inference_diagnostics?: InferenceDiagnostics | null;
   stage_reached: string;
   can_execute: boolean;
+  rejection_code?: string | null;
+  rejection_reason?: string | null;
+  slot_map?: Record<string, string> | null;
+  masked_question?: string | null;
   error: string | null;
 }
 
@@ -133,5 +141,15 @@ export interface ExecuteResponse {
   is_truncated: boolean;
   warning: string | null;
   error: string | null;
+  rejection_code?: string | null;
+  rejection_reason?: string | null;
   validation?: ValidationSummary | null;
+}
+
+export interface QueryHistoryRecord {
+  id: string;
+  timestamp: number;
+  question: string;
+  generation: GenerateResponse;
+  execution: ExecuteResponse | null;
 }

@@ -1,5 +1,5 @@
 """
-FastAPI Route Handlers for NL2SQL Backend (Milestone 5.2).
+FastAPI Route Handlers for NL2SQL Backend.
 
 Exposes:
 - GET  /api/health   -> Check model status and MySQL connectivity
@@ -59,7 +59,7 @@ def _to_validation_summary(val_res: ValidationResult) -> ValidationSummary:
 
 
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
-_DEFAULT_CHECKPOINT_LABEL = "checkpoints/candidates/phase2_clean_best.pt"
+_DEFAULT_CHECKPOINT_LABEL = "checkpoints/candidates/phase3_best.pt"
 
 
 def _resolve_checkpoint_label(pipeline: NL2SQLPipeline) -> str:
@@ -238,17 +238,63 @@ def generate_sql(request: Request, body: GenerateRequest) -> GenerateResponse:
     pipeline = _get_pipeline(request)
     target_schema = body.schema_override or pipeline.default_schema
 
+    gen_kwargs = {}
+    if not body.enable_scope_gate:
+        gen_kwargs["enable_scope_gate"] = body.enable_scope_gate
+    if body.allow_joins_and_aggregations is not None:
+        gen_kwargs["allow_joins_and_aggregations"] = body.allow_joins_and_aggregations
+
     try:
         inf_res = pipeline.generate_sql(
             question=body.question,
             schema=target_schema,
             max_length=body.max_length,
+            **gen_kwargs,
         )
     except Exception as err:
         logger.error(f"Inference error for question '{body.question}': {err}")
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Model inference failed: {err}",
+        )
+
+    raw_code = getattr(inf_res, "rejection_code", None)
+    raw_reason = getattr(inf_res, "rejection_reason", None)
+    rejection_code = raw_code if isinstance(raw_code, str) and raw_code else None
+    rejection_reason = raw_reason if isinstance(raw_reason, str) and raw_reason else None
+
+    inf_diag = InferenceDiagnostics(
+        tokens=list(inf_res.tokens),
+        source_tokens=list(inf_res.source_tokens),
+        source_unk_count=inf_res.source_unk_count,
+        target_unk_count=inf_res.target_unk_count,
+    )
+
+    if rejection_code or rejection_reason:
+        reason_msg = rejection_reason or f"Query rejected by scope gate ({rejection_code})."
+        val_res = ValidationResult(
+            is_valid=False,
+            is_syntax_valid=False,
+            is_permitted_read_only=False,
+            is_schema_compatible=(rejection_code != "OUT_OF_SCHEMA"),
+            is_in_supported_scope=(rejection_code != "UNSUPPORTED_CONSTRUCT"),
+            is_in_model_scope=(rejection_code != "UNSUPPORTED_CONSTRUCT"),
+            normalized_sql=None,
+            raw_sql="",
+            errors=[reason_msg],
+            ast_details={"rejection_code": rejection_code} if rejection_code else {},
+        )
+        return GenerateResponse(
+            question=inf_res.question,
+            schema_signature=inf_res.schema,
+            generated_sql=None,
+            validation=_to_validation_summary(val_res),
+            inference_diagnostics=inf_diag,
+            stage_reached="rejected",
+            can_execute=False,
+            rejection_code=rejection_code,
+            rejection_reason=reason_msg,
+            error=reason_msg,
         )
 
     val_res = pipeline.validate_sql(
@@ -258,13 +304,6 @@ def generate_sql(request: Request, body: GenerateRequest) -> GenerateResponse:
     )
 
     validation_summary = _to_validation_summary(val_res)
-    inf_diag = InferenceDiagnostics(
-        tokens=list(inf_res.tokens),
-        source_tokens=list(inf_res.source_tokens),
-        source_unk_count=inf_res.source_unk_count,
-        target_unk_count=inf_res.target_unk_count,
-    )
-
     stage_reached = "execution_pending" if val_res.is_valid else "validation"
     error_msg = None if val_res.is_valid else val_res.error_message
 

@@ -1,5 +1,5 @@
 """
-End-to-End NL2SQL Pipeline Orchestrator (Milestone 4, Task 4.4).
+End-to-End NL2SQL Pipeline Orchestrator.
 
 Connects:
 1. Model inference (natural language question -> model-generated SQL).
@@ -27,6 +27,8 @@ def _inference_result_to_dict(res: Optional[InferenceResult]) -> Optional[dict[s
     """Converts an InferenceResult dataclass instance to a dictionary."""
     if res is None:
         return None
+    rejection_code = getattr(res, "rejection_code", None)
+    rejection_reason = getattr(res, "rejection_reason", None)
     return {
         "sql": res.sql,
         "tokens": list(res.tokens),
@@ -38,6 +40,8 @@ def _inference_result_to_dict(res: Optional[InferenceResult]) -> Optional[dict[s
         "generated_token_ids": list(res.generated_token_ids),
         "question": res.question,
         "schema": res.schema,
+        "rejection_code": rejection_code if isinstance(rejection_code, str) else None,
+        "rejection_reason": rejection_reason if isinstance(rejection_reason, str) else None,
     }
 
 
@@ -126,7 +130,7 @@ class NL2SQLPipeline:
     @classmethod
     def from_checkpoint(
         cls,
-        checkpoint_path: Union[str, Path] = "checkpoints/candidates/phase2_clean_best.pt",
+        checkpoint_path: Union[str, Path] = "checkpoints/candidates/phase3_best.pt",
         db_config: Optional[DatabaseConfig] = None,
         executor: Optional[SQLExecutor] = None,
         default_schema: Optional[str] = None,
@@ -170,6 +174,8 @@ class NL2SQLPipeline:
         question: str,
         schema: Optional[str] = None,
         max_length: int = 60,
+        enable_scope_gate: Optional[bool] = None,
+        allow_joins_and_aggregations: Optional[bool] = None,
     ) -> InferenceResult:
         """
         Runs model inference to generate an SQL query from a question.
@@ -179,15 +185,23 @@ class NL2SQLPipeline:
             question: Natural language query.
             schema: Database schema definition (or None for default).
             max_length: Maximum number of tokens to generate.
+            enable_scope_gate: Optional override for QueryScopeGate enforcement.
+            allow_joins_and_aggregations: Optional override permitting JOIN/GROUP BY/aggregates.
 
         Returns:
             InferenceResult dataclass.
         """
         target_schema = schema if schema is not None else self.default_schema
+        extra_kwargs: dict[str, Any] = {}
+        if enable_scope_gate is not None:
+            extra_kwargs["enable_scope_gate"] = enable_scope_gate
+        if allow_joins_and_aggregations is not None:
+            extra_kwargs["allow_joins_and_aggregations"] = allow_joins_and_aggregations
         return self.inference_pipeline.predict(
             question=question,
             schema=target_schema,
             max_length=max_length,
+            **extra_kwargs,
         )
 
     def validate_sql(
@@ -256,14 +270,17 @@ class NL2SQLPipeline:
         approved: bool = False,
         max_rows: Optional[int] = None,
         max_length: int = 60,
+        enable_scope_gate: Optional[bool] = None,
+        allow_joins_and_aggregations: Optional[bool] = None,
     ) -> PipelineResult:
         """
         Executes the full NL2SQL pipeline from natural language to retrieved records.
 
         Steps:
-        1. Model inference generates candidate SQL.
+        1. Model inference (with pre-inference QueryScopeGate) generates candidate SQL
+           or rejects out-of-schema/unsupported questions cleanly.
         2. SQLValidator inspects syntax, safety, scope, and schema.
-        3. If validation fails, pipeline halts immediately.
+        3. If rejected or validation fails, pipeline halts immediately.
         4. If approved=False, pipeline halts at execution_pending stage and returns the validated SQL.
         5. If approved=True, executes query against MySQL and returns records.
 
@@ -273,18 +290,26 @@ class NL2SQLPipeline:
             approved: Whether caller explicitly approves execution if validation passes.
             max_rows: Maximum records to retrieve.
             max_length: Maximum inference generation length.
+            enable_scope_gate: Optional override for QueryScopeGate enforcement.
+            allow_joins_and_aggregations: Optional override permitting JOIN/GROUP BY/aggregates.
 
         Returns:
             PipelineResult containing outcomes of all attempted stages.
         """
         target_schema = schema if schema is not None else self.default_schema
 
-        # Stage 1: Model Inference
+        # Stage 1: Model Inference (with Scope Gate)
         try:
+            extra_kwargs: dict[str, Any] = {}
+            if enable_scope_gate is not None:
+                extra_kwargs["enable_scope_gate"] = enable_scope_gate
+            if allow_joins_and_aggregations is not None:
+                extra_kwargs["allow_joins_and_aggregations"] = allow_joins_and_aggregations
             inf_res = self.generate_sql(
                 question=question,
                 schema=target_schema,
                 max_length=max_length,
+                **extra_kwargs,
             )
         except Exception as err:
             return PipelineResult(
@@ -293,6 +318,36 @@ class NL2SQLPipeline:
                 approved=approved,
                 stage_reached="inference",
                 error=f"Inference stage failed: {err}",
+            )
+
+        raw_rej_code = getattr(inf_res, "rejection_code", None)
+        raw_rej_reason = getattr(inf_res, "rejection_reason", None)
+        rejection_code = raw_rej_code if isinstance(raw_rej_code, str) else None
+        rejection_reason = raw_rej_reason if isinstance(raw_rej_reason, str) else None
+        if rejection_code or rejection_reason:
+            reason_msg = rejection_reason or f"Query rejected by scope gate ({rejection_code})."
+            gate_val = ValidationResult(
+                is_valid=False,
+                is_syntax_valid=False,
+                is_permitted_read_only=False,
+                is_schema_compatible=(rejection_code != "OUT_OF_SCHEMA"),
+                is_in_supported_scope=(rejection_code != "UNSUPPORTED_CONSTRUCT"),
+                is_in_model_scope=(rejection_code != "UNSUPPORTED_CONSTRUCT"),
+                normalized_sql=None,
+                raw_sql="",
+                errors=[reason_msg],
+                ast_details={"rejection_code": rejection_code} if rejection_code else {},
+            )
+            return PipelineResult(
+                question=question,
+                schema=target_schema,
+                generated_sql="",
+                inference_result=inf_res,
+                validation_result=gate_val,
+                execution_result=None,
+                approved=approved,
+                stage_reached="rejected",
+                error=reason_msg,
             )
 
         gen_sql = inf_res.sql
@@ -351,3 +406,6 @@ class NL2SQLPipeline:
             stage_reached=stage,
             error=error_summary,
         )
+
+
+PipelineOrchestrator = NL2SQLPipeline

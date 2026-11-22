@@ -1,5 +1,5 @@
 """
-CLI Entrypoint Script to Launch the NL2SQL FastAPI Server (Milestone 5.2).
+CLI Entrypoint Script to Launch the NL2SQL FastAPI Server.
 
 Usage:
     python run_server.py
@@ -50,7 +50,7 @@ def main() -> None:
     args = parse_args()
 
     print("=" * 70)
-    print("  Schema-Aware NL2SQL FastAPI Server (Milestone 5.2)")
+    print("  Schema-Aware NL2SQL FastAPI Server")
     print("=" * 70)
     print(f"  Host:         {args.host}")
     print(f"  Port:         {args.port}")

@@ -1,5 +1,5 @@
 """
-Pydantic Request and Response Schemas for NL2SQL FastAPI Backend (Milestone 5.2).
+Pydantic Request and Response Schemas for NL2SQL FastAPI Backend.
 
 Defines strongly-typed data contracts for all API endpoints:
 - GET  /api/health
@@ -117,6 +117,14 @@ class GenerateRequest(BaseModel):
         le=200,
         description="Maximum number of tokens to generate.",
     )
+    enable_scope_gate: bool = Field(
+        True,
+        description="Whether to run pre-inference schema and scope rejection checks.",
+    )
+    allow_joins_and_aggregations: Optional[bool] = Field(
+        True,
+        description="Whether to permit queries requiring JOINs or aggregations/GROUP BY.",
+    )
 
     @field_validator("question")
     @classmethod
@@ -166,6 +174,14 @@ class GenerateResponse(BaseModel):
     can_execute: bool = Field(
         ...,
         description="True if validation passed and query is eligible for execution approval.",
+    )
+    rejection_code: Optional[str] = Field(
+        None,
+        description="Optional scope-gate rejection code ('OUT_OF_SCHEMA', 'UNSUPPORTED_CONSTRUCT').",
+    )
+    rejection_reason: Optional[str] = Field(
+        None,
+        description="Optional human-readable scope-gate rejection explanation.",
     )
     error: Optional[str] = Field(None, description="Error message if generation or validation failed.")
 

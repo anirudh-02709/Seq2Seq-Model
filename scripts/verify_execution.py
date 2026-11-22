@@ -1,5 +1,5 @@
 """
-End-to-End NL2SQL Execution Pipeline Verification CLI Tool (Milestone 4, Task 4.4).
+End-to-End NL2SQL Execution Pipeline Verification CLI Tool.
 
 Verifies:
 1. Checkpoint loading and inference (Question -> SQL).
@@ -38,8 +38,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--checkpoint",
         type=str,
-        default="checkpoints/candidates/phase2_clean_best.pt",
-        help="Path to trained model checkpoint (default: checkpoints/candidates/phase2_clean_best.pt).",
+        default="checkpoints/candidates/phase3_best.pt",
+        help="Path to trained model checkpoint (default: checkpoints/candidates/phase3_best.pt).",
     )
     parser.add_argument(
         "--question",
@@ -116,7 +116,7 @@ def run_pipeline_demo() -> int:
 
     if not args.json:
         print("=" * 76)
-        print("  NL2SQL End-to-End Pipeline Verification (Milestone 4, Task 4.4)")
+        print("  NL2SQL End-to-End Pipeline Verification")
         print("=" * 76)
         print(f"Model Checkpoint:    {args.checkpoint}")
         print(f"Approval Granted:    {args.approve}")

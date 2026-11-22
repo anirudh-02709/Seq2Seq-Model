@@ -73,7 +73,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--checkpoint",
         type=str,
-        default="checkpoints/candidates/phase2_clean_best.pt",
+        default="checkpoints/candidates/phase3_best.pt",
         help="Path to trained PyTorch model checkpoint.",
     )
     parser.add_argument(
@@ -168,7 +168,7 @@ def identify_oov_literals(ref_sql: str, tgt_vocab: Any, tokenizer: Any) -> tuple
 
 
 def run_benchmark(
-    checkpoint_path: str = "checkpoints/candidates/phase2_clean_best.pt",
+    checkpoint_path: str = "checkpoints/candidates/phase3_best.pt",
     benchmark_file: str = "data/benchmark_eval.jsonl",
     output_path: str = "benchmark_results.json",
     report_path: str = "BENCHMARK_EVALUATION_REPORT.md",
@@ -212,7 +212,13 @@ def run_benchmark(
     tgt_vocab = inference_pipeline.tgt_vocab
     tokenizer = inference_pipeline.tokenizer
     exec_device = str(inference_pipeline.device)
-    print(f"  Architecture: 1-layer GRU Encoder + Bahdanau Attention + 1-layer GRU Decoder")
+    enc_cfg = inference_pipeline.model.encoder
+    dec_cfg = inference_pipeline.model.decoder
+    enc_dir = "Bidirectional " if getattr(enc_cfg, "bidirectional", False) else ""
+    print(
+        f"  Architecture: {getattr(enc_cfg, 'num_layers', 1)}-layer {enc_dir}GRU Encoder "
+        f"+ Bahdanau Attention + {getattr(dec_cfg, 'num_layers', 1)}-layer GRU Decoder"
+    )
     print(f"  Checkpoint Epoch: {inference_pipeline.checkpoint_info.get('epoch')}")
     print(f"  Vocabularies: Source={len(src_vocab)} tokens, Target={len(tgt_vocab)} tokens")
     print(f"  Inference Device: {exec_device}")

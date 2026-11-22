@@ -1,5 +1,5 @@
 """
-SQL Validation Result Data Structures (Milestone 4, Task 4.3).
+SQL Validation Result Data Structures.
 
 Encapsulates the structured results of SQL validation, including syntax
 correctness, read-only safety permissions, schema compatibility, and model scope.

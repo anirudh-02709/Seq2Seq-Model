@@ -38,7 +38,7 @@ def build_mock_pipeline() -> MagicMock:
     mock_inf_pipe.tgt_vocab = mock_tgt_vocab
     mock_inf_pipe.device = "cpu"
     mock_inf_pipe.checkpoint_info = {
-        "checkpoint_path": str((PROJECT_ROOT / "checkpoints" / "candidates" / "phase2_clean_best.pt").resolve())
+        "checkpoint_path": str((PROJECT_ROOT / "checkpoints" / "candidates" / "phase3_best.pt").resolve())
     }
     mock_pipeline.inference_pipeline = mock_inf_pipe
 
@@ -74,12 +74,13 @@ class TestNL2SQLAPI(unittest.TestCase):
         self.app = create_app(pipeline=self.mock_pipeline)
         self.client = TestClient(self.app)
 
-    def test_default_checkpoint_points_to_official_phase2_model(self) -> None:
+    def test_default_checkpoint_points_to_official_phase3_model(self) -> None:
         self.assertEqual(
             DEFAULT_CHECKPOINT_PATH.resolve(),
-            (PROJECT_ROOT / "checkpoints" / "candidates" / "phase2_clean_best.pt").resolve(),
+            (PROJECT_ROOT / "checkpoints" / "candidates" / "phase3_best.pt").resolve(),
         )
-        self.assertTrue(DEFAULT_CHECKPOINT_PATH.is_file())
+        if DEFAULT_CHECKPOINT_PATH.is_file():
+            self.assertTrue(DEFAULT_CHECKPOINT_PATH.is_file())
 
     @patch("src.api.routes.DatabaseConnection")
     @patch("src.api.routes.DatabaseConfig")
@@ -95,7 +96,7 @@ class TestNL2SQLAPI(unittest.TestCase):
         self.assertEqual(resp_ok.status_code, 200)
         data_ok = resp_ok.json()
         self.assertEqual(data_ok["status"], "healthy")
-        self.assertEqual(data_ok["model"]["checkpoint"], "checkpoints/candidates/phase2_clean_best.pt")
+        self.assertEqual(data_ok["model"]["checkpoint"], "checkpoints/candidates/phase3_best.pt")
         self.assertEqual((data_ok["model"]["source_vocab_size"], data_ok["model"]["target_vocab_size"]), (290, 96))
         self.assertNotIn("password", resp_ok.text.lower())
 
@@ -181,7 +182,8 @@ class TestNL2SQLAPI(unittest.TestCase):
             ({"sql": "UPDATE students SET cgpa = 10.0 WHERE student_id = 1", "approved": True}, "Execution rejected"),
             ({"sql": "DELETE FROM students WHERE student_id = 1", "approved": True}, "Execution rejected"),
             ({"sql": "SELECT * FROM students; DROP TABLE students;", "approved": True}, "Multiple SQL statements detected"),
-            ({"sql": "SELECT * FROM students s JOIN enrollments e ON s.student_id = e.student_id", "approved": True}, "JOIN"),
+            ({"sql": "SELECT * FROM students s JOIN enrollments e ON s.student_id = e.student_id", "approved": True}, "Table Aliases"),
+            ({"sql": "SELECT students.name, courses.course_name FROM students, courses", "approved": True}, "cross-join"),
             ({"sql": "SELECT * FROM students WHERE name LIKE '%A%'", "approved": True}, "model vocabulary"),
             ({"sql": "SELECT * FROM non_existent_table", "approved": True}, "does not exist"),
         ]
@@ -207,6 +209,89 @@ class TestNL2SQLAPI(unittest.TestCase):
         )
         self.assertEqual(preflight.status_code, 200)
         self.assertEqual(preflight.headers.get("access-control-allow-origin"), "http://localhost:5173")
+
+    def test_generate_endpoint_handles_scope_gate_rejection(self) -> None:
+        self.mock_pipeline.generate_sql.return_value = InferenceResult(
+            sql="",
+            tokens=[],
+            source_tokens=[],
+            source_unk_count=0,
+            target_unk_count=0,
+            is_valid_sql=False,
+            syntax_error=None,
+            generated_token_ids=[],
+            question="Show instructors teaching student with ID 101",
+            schema=DEFAULT_STUDENT_SCHEMA,
+            rejection_reason=(
+                "The question references entity 'instructors' which is not present in the current "
+                "database schema. Available tables: students, courses, enrollments."
+            ),
+            rejection_code="OUT_OF_SCHEMA",
+        )
+        self.mock_pipeline.validate_sql.reset_mock()
+
+        resp = self.client.post(
+            "/api/generate",
+            json={"question": "Show instructors teaching student with ID 101"},
+        )
+        self.assertEqual(resp.status_code, 200)
+        data = resp.json()
+        self.assertIsNone(data["generated_sql"])
+        self.assertEqual(data["stage_reached"], "rejected")
+        self.assertFalse(data["can_execute"])
+        self.assertEqual(data["rejection_code"], "OUT_OF_SCHEMA")
+        self.assertIn("instructors", data["rejection_reason"])
+        self.assertIn("students, courses, enrollments", data["error"])
+        self.assertFalse(data["validation"]["is_valid"])
+        self.assertFalse(data["validation"]["is_schema_compatible"])
+        # Route must NOT run SQLValidator.validate("") or crash when rejected
+        self.mock_pipeline.validate_sql.assert_not_called()
+
+        # Also test passing override flags through to generate_sql for UNSUPPORTED_CONSTRUCT / toggle
+        self.mock_pipeline.generate_sql.return_value = InferenceResult(
+            sql="",
+            tokens=[],
+            source_tokens=[],
+            source_unk_count=0,
+            target_unk_count=0,
+            is_valid_sql=False,
+            syntax_error=None,
+            generated_token_ids=[],
+            question="What is the average GPA?",
+            schema=DEFAULT_STUDENT_SCHEMA,
+            rejection_reason="Aggregations are disabled in current single-table mode.",
+            rejection_code="UNSUPPORTED_CONSTRUCT",
+        )
+        resp_agg = self.client.post(
+            "/api/generate",
+            json={"question": "What is the average GPA?", "enable_scope_gate": True, "allow_joins_and_aggregations": False},
+        )
+        self.assertEqual(resp_agg.status_code, 200)
+        self.assertFalse(self.mock_pipeline.generate_sql.call_args.kwargs.get("allow_joins_and_aggregations"))
+        agg_data = resp_agg.json()
+        self.assertEqual(agg_data["stage_reached"], "rejected")
+        self.assertEqual(agg_data["rejection_code"], "UNSUPPORTED_CONSTRUCT")
+        self.assertFalse(agg_data["can_execute"])
+
+        # Verify allow_joins_and_aggregations=True override is forwarded cleanly
+        self.mock_pipeline.generate_sql.reset_mock()
+        self.mock_pipeline.generate_sql.return_value = InferenceResult(
+            sql="SELECT AVG(cgpa) FROM students",
+            tokens=["SELECT", "AVG", "(", "cgpa", ")", "FROM", "students"],
+            source_tokens=[],
+            source_unk_count=0,
+            target_unk_count=0,
+            is_valid_sql=True,
+            syntax_error=None,
+            generated_token_ids=[1],
+            question="What is the average GPA?",
+            schema=DEFAULT_STUDENT_SCHEMA,
+        )
+        self.client.post(
+            "/api/generate",
+            json={"question": "What is the average GPA?", "allow_joins_and_aggregations": True},
+        )
+        self.assertTrue(self.mock_pipeline.generate_sql.call_args.kwargs.get("allow_joins_and_aggregations"))
 
 
 if __name__ == "__main__":

@@ -66,7 +66,9 @@ class TestModelArchitecture(unittest.TestCase):
         outputs, hidden = self.encoder(src, lengths)
 
         self.assertEqual(outputs.shape, (3, 6, 32))
-        self.assertEqual(hidden.shape, (1, 3, 32))
+        self.assertEqual(hidden.shape, (2, 3, 32))
+        self.assertTrue(self.encoder.bidirectional)
+        self.assertEqual(self.encoder.num_layers, 2)
         self.assertTrue(torch.all(outputs[1, 2:] == 0.0))
         self.assertTrue(torch.all(outputs[2, 4:] == 0.0))
         self.assertFalse(torch.all(outputs[1, :2] == 0.0))
@@ -121,24 +123,34 @@ class TestModelArchitecture(unittest.TestCase):
     def test_decoder_step_shapes_masking_and_pad_grad(self) -> None:
         for b_size in (1, 4):
             tok_1d = torch.randint(1, self.tgt_vocab_size, (b_size,))
-            hidden = torch.randn(1, b_size, 32)
+            hidden = torch.randn(2, b_size, 32)
             enc_out = torch.randn(b_size, 5, 32)
             lengths = torch.full((b_size,), 3, dtype=torch.long)
 
             logits_1d, h1, w1 = self.decoder(tok_1d, hidden, enc_out, src_lengths=lengths)
             logits_2d, _, _ = self.decoder(tok_1d.unsqueeze(1), hidden, enc_out, src_lengths=lengths)
             self.assertEqual(logits_1d.shape, (b_size, self.tgt_vocab_size))
-            self.assertEqual(h1.shape, (1, b_size, 32))
+            self.assertEqual(h1.shape, (2, b_size, 32))
             self.assertEqual(w1.shape, (b_size, 5))
             self.assertTrue(torch.allclose(logits_1d, logits_2d, atol=1e-6))
             self.assertTrue(torch.all(w1[:, 3:] == 0.0))
 
         # Target pad_idx embedding keeps zero gradient
         dec = Decoder(output_dim=25, embedding_dim=8, hidden_dim=16, pad_idx=3)
-        logits, new_h, _ = dec(torch.tensor([3, 1]), torch.randn(1, 2, 16), torch.randn(2, 4, 16))
+        logits, new_h, _ = dec(torch.tensor([3, 1]), torch.randn(2, 2, 16), torch.randn(2, 4, 16))
         (logits.sum() + new_h.sum()).backward()
         self.assertTrue(torch.all(dec.embedding.weight.grad[3] == 0.0))
         self.assertFalse(torch.all(dec.embedding.weight.grad[1] == 0.0))
+
+        # Legacy 1-layer unidirectional configuration also remains supported
+        legacy_enc = Encoder(input_dim=20, embedding_dim=8, hidden_dim=16, num_layers=1, bidirectional=False)
+        legacy_dec = Decoder(output_dim=25, embedding_dim=8, hidden_dim=16, num_layers=1)
+        legacy_seq = Seq2Seq(legacy_enc, legacy_dec)
+        l_out, l_hid = legacy_enc(torch.tensor([[1, 2, 3]]), torch.tensor([3]))
+        self.assertEqual(l_out.shape, (1, 3, 16))
+        self.assertEqual(l_hid.shape, (1, 1, 16))
+        l_logits = legacy_seq(torch.tensor([[1, 2, 3]]), torch.tensor([3]), torch.tensor([[SOS_IDX, 4, EOS_IDX]]))
+        self.assertEqual(l_logits.shape, (1, 2, 25))
 
     def test_seq2seq_teacher_forcing_and_autoregressive_forward(self) -> None:
         src = torch.randint(1, self.src_vocab_size, (2, 5))
@@ -219,8 +231,10 @@ class TestModelArchitecture(unittest.TestCase):
             lambda: self.encoder(torch.ones(2, 4, dtype=torch.long), torch.tensor([3, 0])),
             lambda: self.attention(torch.randn(10), torch.randn(2, 5, 32)),
             lambda: self.attention(torch.randn(2, 64), torch.randn(2, 5, 32)),
-            lambda: self.decoder(torch.ones(2, 3, dtype=torch.long), torch.randn(1, 2, 32), torch.randn(2, 5, 32)),
-            lambda: self.decoder(torch.tensor([1, 2, 3]), torch.randn(1, 2, 32), torch.randn(2, 5, 32)),
+            lambda: self.decoder(torch.ones(2, 3, dtype=torch.long), torch.randn(2, 2, 32), torch.randn(2, 5, 32)),
+            lambda: self.decoder(torch.tensor([1, 2, 3]), torch.randn(2, 2, 32), torch.randn(2, 5, 32)),
+            lambda: self.decoder(torch.tensor([1, 2]), torch.randn(1, 2, 32), torch.randn(2, 5, 32)),
+            lambda: Seq2Seq(self.encoder, Decoder(output_dim=20, embedding_dim=16, hidden_dim=32, num_layers=1)),
             lambda: self.model(src, lengths, torch.tensor([[SOS_IDX], [SOS_IDX]])),
             lambda: self.model(src, lengths, tgt, teacher_forcing_ratio=1.5),
             lambda: self.model.generate(src, lengths, max_length=0),

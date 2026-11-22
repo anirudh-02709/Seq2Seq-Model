@@ -59,16 +59,24 @@ class Seq2Seq(nn.Module):
         if not isinstance(decoder, Decoder):
             raise TypeError(f"Expected decoder to be an instance of Decoder, got {type(decoder)}.")
 
-        # Ensure compatibility of hidden dimensions between encoder and decoder
+        # Ensure compatibility of dimensions and layer counts between encoder and decoder
         if encoder.hidden_dim != decoder.hidden_dim:
             raise ValueError(
                 f"Dimension mismatch: encoder hidden_dim ({encoder.hidden_dim}) "
                 f"does not match decoder hidden_dim ({decoder.hidden_dim})."
             )
-        if encoder.hidden_dim != decoder.enc_hidden_dim:
+        encoder_out_dim = getattr(encoder, "output_dim", encoder.hidden_dim)
+        if encoder_out_dim != decoder.enc_hidden_dim:
             raise ValueError(
-                f"Dimension mismatch: encoder hidden_dim ({encoder.hidden_dim}) "
+                f"Dimension mismatch: encoder output_dim ({encoder_out_dim}) "
                 f"does not match decoder enc_hidden_dim ({decoder.enc_hidden_dim})."
+            )
+        enc_layers = getattr(encoder, "num_layers", 1)
+        dec_layers = getattr(decoder, "num_layers", 1)
+        if enc_layers != dec_layers:
+            raise ValueError(
+                f"Layer count mismatch: encoder num_layers ({enc_layers}) "
+                f"does not match decoder num_layers ({dec_layers})."
             )
 
         self.encoder = encoder
@@ -80,6 +88,8 @@ class Seq2Seq(nn.Module):
         self.unk_idx = unk_idx
 
         self.hidden_dim = encoder.hidden_dim
+        self.num_layers = enc_layers
+        self.bidirectional = bool(getattr(encoder, "bidirectional", False))
         self.source_vocab_size = encoder.input_dim
         self.target_vocab_size = decoder.output_dim
 

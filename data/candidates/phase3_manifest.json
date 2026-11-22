@@ -1,0 +1,75 @@
+{
+  "dataset_name": "NL2SQL Student DB Dataset Phase 3",
+  "description": "Balanced 4-population Phase 3 NL2SQL candidate dataset covering varied projections, ordering/superlatives, aggregations/GROUP BY/HAVING, and multi-table FK JOINs.",
+  "schema": "students(student_id, name, age, department, cgpa) | courses(course_id, course_name, credits) | enrollments(enrollment_id, student_id, course_id, semester, marks)",
+  "slot_filling": true,
+  "total_examples": 2400,
+  "split_counts": {
+    "train": 1800,
+    "val": 300,
+    "test": 300
+  },
+  "unique_ast_templates_by_split": {
+    "train": 420,
+    "val": 92,
+    "test": 91
+  },
+  "population_distribution": {
+    "single_table_filter_projection": 480,
+    "ordering_topk_superlatives": 480,
+    "aggregations_grouping": 480,
+    "multitable_fk_joins": 960
+  },
+  "population_by_split": {
+    "train": {
+      "single_table_filter_projection": 360,
+      "ordering_topk_superlatives": 360,
+      "aggregations_grouping": 360,
+      "multitable_fk_joins": 720
+    },
+    "val": {
+      "single_table_filter_projection": 60,
+      "ordering_topk_superlatives": 60,
+      "aggregations_grouping": 60,
+      "multitable_fk_joins": 120
+    },
+    "test": {
+      "single_table_filter_projection": 60,
+      "ordering_topk_superlatives": 60,
+      "aggregations_grouping": 60,
+      "multitable_fk_joins": 120
+    }
+  },
+  "table_distribution": {
+    "students": 883,
+    "courses": 137,
+    "enrollments": 420,
+    "students,enrollments": 808,
+    "enrollments,courses": 54,
+    "students,enrollments,courses": 98
+  },
+  "supported_sql_features": [
+    "SELECT",
+    "JOIN ... ON",
+    "COUNT",
+    "AVG",
+    "SUM",
+    "MIN",
+    "MAX",
+    "WHERE",
+    "=",
+    "!=",
+    ">",
+    "<",
+    ">=",
+    "<=",
+    "AND",
+    "OR",
+    "GROUP BY",
+    "HAVING",
+    "ORDER BY",
+    "ASC",
+    "DESC",
+    "LIMIT"
+  ]
+}

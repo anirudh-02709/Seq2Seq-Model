@@ -1,5 +1,5 @@
 """
-MySQL Verification and Schema Inspection CLI Tool (Milestone 4, Task 4.2).
+MySQL Verification and Schema Inspection CLI Tool.
 
 Usage:
     python scripts/verify_mysql.py
@@ -50,7 +50,7 @@ def run_verification(env_file: str | None = None, inspect_schema: bool = False) 
     config = DatabaseConfig.from_env(env_file=env_file)
 
     print("=" * 70)
-    print("MySQL Database Connectivity Verification (Milestone 4, Task 4.2)")
+    print("MySQL Database Connectivity Verification")
     print("=" * 70)
     print(f"Target Host:     {config.host}")
     print(f"Target Port:     {config.port}")

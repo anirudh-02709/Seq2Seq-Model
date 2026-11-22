@@ -20,6 +20,7 @@ from torch.utils.data import DataLoader, Dataset
 
 from src.data.tokenizer import (
     PAD_IDX,
+    LiteralSlotExtractor,
     NL2SQLTokenizer,
 )
 from src.data.vocabulary import (
@@ -143,6 +144,8 @@ class NL2SQLDataset(Dataset):
         decoder_add_eos: bool = True,
         lowercase_encoder: bool = True,
         data_dir: Union[str, Path] = "data",
+        use_slot_filling: bool = False,
+        slot_extractor: Optional[LiteralSlotExtractor] = None,
     ) -> None:
         """
         Initializes the dataset.
@@ -158,6 +161,9 @@ class NL2SQLDataset(Dataset):
             decoder_add_eos: Whether to append EOS token to decoder target sequence.
             lowercase_encoder: Whether encoder questions/schema are lowercased.
             data_dir: Directory for loading splits if records_or_path is a split name.
+            use_slot_filling: Whether to apply paired typed literal slot extraction
+                (``<NUM_i>``, ``<STR_i>``) to question/SQL pairs before tokenization.
+            slot_extractor: Optional :class:`LiteralSlotExtractor` instance.
         """
         if isinstance(records_or_path, list):
             self.records = records_or_path
@@ -182,6 +188,12 @@ class NL2SQLDataset(Dataset):
         self.encoder_add_eos = encoder_add_eos
         self.decoder_add_sos = decoder_add_sos
         self.decoder_add_eos = decoder_add_eos
+        self.use_slot_filling = use_slot_filling
+        self.slot_extractor = (
+            slot_extractor
+            if slot_extractor is not None
+            else (LiteralSlotExtractor() if use_slot_filling else None)
+        )
 
     def __len__(self) -> int:
         return len(self.records)
@@ -192,6 +204,7 @@ class NL2SQLDataset(Dataset):
         
         Returns a dictionary containing:
             - Raw fields: id, schema, question, sql, category, table.
+            - Slot fields: masked_question, masked_sql, slot_map.
             - Token sequences: encoder_tokens, decoder_tokens.
             - Numerical tensor sequences: encoder_input_ids, decoder_target_ids.
             - Sequence lengths: encoder_length, decoder_length.
@@ -201,11 +214,30 @@ class NL2SQLDataset(Dataset):
         question = record["question"]
         sql = record["sql"]
 
+        if self.use_slot_filling:
+            raw_question = record.get("raw_question", question)
+            raw_sql = record.get("raw_sql", sql)
+            if "slot_map" in record and ("raw_question" in record or "raw_sql" in record):
+                masked_question = question
+                masked_sql = sql
+                slot_map = dict(record["slot_map"])
+            else:
+                assert self.slot_extractor is not None
+                masked_question, masked_sql, slot_map = self.slot_extractor.extract_paired(
+                    raw_question, raw_sql
+                )
+        else:
+            raw_question = question
+            raw_sql = sql
+            masked_question = question
+            masked_sql = sql
+            slot_map = dict(record.get("slot_map", {}))
+
         # 1. Tokenize encoder input (combined schema + question)
-        encoder_tokens = self.tokenizer.tokenize_encoder_record(schema, question)
+        encoder_tokens = self.tokenizer.tokenize_encoder_record(schema, masked_question)
 
         # 2. Tokenize decoder target (SQL query)
-        decoder_tokens = self.tokenizer.tokenize_sql(sql)
+        decoder_tokens = self.tokenizer.tokenize_sql(masked_sql)
 
         # 3. Convert to numerical IDs
         encoder_ids = self.src_vocab.to_indices(
@@ -222,8 +254,11 @@ class NL2SQLDataset(Dataset):
         return {
             "id": record["id"],
             "schema": schema,
-            "question": question,
-            "sql": sql,
+            "question": raw_question,
+            "sql": raw_sql,
+            "masked_question": masked_question,
+            "masked_sql": masked_sql,
+            "slot_map": slot_map,
             "category": record.get("category", ""),
             "table": record.get("table", ""),
             "encoder_tokens": encoder_tokens,
@@ -292,6 +327,9 @@ class NL2SQLCollator:
             "schemas": [item["schema"] for item in batch],
             "questions": [item["question"] for item in batch],
             "sqls": [item["sql"] for item in batch],
+            "masked_questions": [item.get("masked_question", item["question"]) for item in batch],
+            "masked_sqls": [item.get("masked_sql", item["sql"]) for item in batch],
+            "slot_maps": [item.get("slot_map", {}) for item in batch],
             "categories": [item["category"] for item in batch],
             "tables": [item["table"] for item in batch],
         }
@@ -335,6 +373,8 @@ def create_all_dataloaders(
     min_freq: int = 1,
     shared_vocab: bool = False,
     num_workers: int = 0,
+    use_slot_filling: bool = False,
+    slot_extractor: Optional[LiteralSlotExtractor] = None,
 ) -> tuple[DataLoader, DataLoader, DataLoader, Vocabulary, Vocabulary]:
     """
     End-to-end preprocessing pipeline loader:
@@ -348,6 +388,11 @@ def create_all_dataloaders(
     """
     train_recs, val_recs, test_recs = load_all_splits(data_dir=data_dir)
     tokenizer = NL2SQLTokenizer()
+    extractor = (
+        slot_extractor
+        if slot_extractor is not None
+        else (LiteralSlotExtractor() if use_slot_filling else None)
+    )
 
     # Build vocabulary EXCLUSIVELY from training data
     src_vocab, tgt_vocab = build_vocabularies(
@@ -355,6 +400,8 @@ def create_all_dataloaders(
         tokenizer=tokenizer,
         min_freq=min_freq,
         shared_vocab=shared_vocab,
+        use_slot_filling=use_slot_filling,
+        slot_extractor=extractor,
     )
 
     train_dataset = NL2SQLDataset(
@@ -362,18 +409,24 @@ def create_all_dataloaders(
         src_vocab=src_vocab,
         tgt_vocab=tgt_vocab,
         tokenizer=tokenizer,
+        use_slot_filling=use_slot_filling,
+        slot_extractor=extractor,
     )
     val_dataset = NL2SQLDataset(
         val_recs,
         src_vocab=src_vocab,
         tgt_vocab=tgt_vocab,
         tokenizer=tokenizer,
+        use_slot_filling=use_slot_filling,
+        slot_extractor=extractor,
     )
     test_dataset = NL2SQLDataset(
         test_recs,
         src_vocab=src_vocab,
         tgt_vocab=tgt_vocab,
         tokenizer=tokenizer,
+        use_slot_filling=use_slot_filling,
+        slot_extractor=extractor,
     )
 
     train_loader = create_dataloader(

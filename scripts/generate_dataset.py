@@ -6,16 +6,19 @@ Generates exactly 300 high-quality question-SQL pairs distributed across:
 - 3 splits (train: 210, validation: 45, test: 45)
 """
 
+import argparse
 import json
 import os
 import sys
 from pathlib import Path
+from typing import Any, Optional
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from src.data.tokenizer import DEFAULT_STUDENT_SCHEMA
+from scripts.phase3_catalog import build_phase3_records
+from src.data.tokenizer import DEFAULT_STUDENT_SCHEMA, LiteralSlotExtractor
 
 SCHEMA_STR = DEFAULT_STUDENT_SCHEMA
 
@@ -390,8 +393,29 @@ RAW_DATA = [
     ("test", "Combined SQL patterns", "enrollments", "Find 3 enrollments in Semester 5 with marks under 80.0, ordered by marks ascending.", "SELECT * FROM enrollments WHERE semester = 'Semester 5' AND marks < 80.0 ORDER BY marks ASC LIMIT 3")
 ]
 
-def generate():
-    os.makedirs("data", exist_ok=True)
+def anonymize_records(
+    records: list[dict[str, Any]],
+    extractor: Optional[LiteralSlotExtractor] = None,
+) -> list[dict[str, Any]]:
+    """Applies paired literal slot-filling across question/SQL dataset records."""
+    slot_extractor = extractor if extractor is not None else LiteralSlotExtractor()
+    masked_records: list[dict[str, Any]] = []
+    for record in records:
+        raw_q = record.get("raw_question", record["question"])
+        raw_sql = record.get("raw_sql", record["sql"])
+        masked_q, masked_sql, slot_map = slot_extractor.extract_paired(raw_q, raw_sql)
+        updated = dict(record)
+        updated["raw_question"] = raw_q
+        updated["raw_sql"] = raw_sql
+        updated["question"] = masked_q
+        updated["sql"] = masked_sql
+        updated["slot_map"] = slot_map
+        masked_records.append(updated)
+    return masked_records
+
+
+def generate(output_dir: str = "data", use_slot_filling: bool = False):
+    os.makedirs(output_dir, exist_ok=True)
     os.makedirs("scripts", exist_ok=True)
 
     print(f"Total raw records defined: {len(RAW_DATA)}")
@@ -465,10 +489,16 @@ def generate():
 
     assert id_counter == 301, f"Expected final id_counter 301, got {id_counter}"
 
+    if use_slot_filling:
+        extractor = LiteralSlotExtractor()
+        formatted_train = anonymize_records(formatted_train, extractor=extractor)
+        formatted_val = anonymize_records(formatted_val, extractor=extractor)
+        formatted_test = anonymize_records(formatted_test, extractor=extractor)
+
     # Write files
-    train_path = os.path.join("data", "train.jsonl")
-    val_path = os.path.join("data", "validation.jsonl")
-    test_path = os.path.join("data", "test.jsonl")
+    train_path = os.path.join(output_dir, "train.jsonl")
+    val_path = os.path.join(output_dir, "validation.jsonl")
+    test_path = os.path.join(output_dir, "test.jsonl")
 
     with open(train_path, "w", encoding="utf-8") as f:
         for r in formatted_train:
@@ -496,6 +526,7 @@ def generate():
         "dataset_name": "NL2SQL Student DB Dataset v1",
         "description": "Natural Language to SQL dataset for single-table queries on nl2sql_student_db.",
         "schema": SCHEMA_STR,
+        "slot_filling": use_slot_filling,
         "total_examples": len(all_records),
         "split_counts": {
             "train": len(formatted_train),
@@ -510,12 +541,130 @@ def generate():
         ]
     }
 
-    manifest_path = os.path.join("data", "dataset_manifest.json")
+    manifest_path = os.path.join(output_dir, "dataset_manifest.json")
     with open(manifest_path, "w", encoding="utf-8") as f:
         json.dump(manifest, f, indent=2, ensure_ascii=False)
 
     print(f"Generated dataset successfully: {train_path}, {val_path}, {test_path}, {manifest_path}")
 
+
+def generate_phase3(
+    output_dir: str = "data/candidates",
+    use_slot_filling: bool = True,
+    legacy_heldout_dir: Optional[str] = "data",
+    check_legacy_leakage: bool = True,
+) -> dict[str, Any]:
+    """
+    Generates Phase 3 multi-population NL2SQL splits (single-table varied projections,
+    ordering/top-K/superlatives, aggregations/GROUP BY/HAVING, and 2/3-table FK JOINs)
+    into `phase3_train.jsonl`, `phase3_val.jsonl`, `phase3_test.jsonl`, and
+    `phase3_manifest.json` with strict cross-split template disjointness.
+    """
+    out_path = Path(output_dir)
+    out_path.mkdir(parents=True, exist_ok=True)
+
+    heldout_path = Path(legacy_heldout_dir) if legacy_heldout_dir else None
+    splits = build_phase3_records(
+        use_slot_filling=use_slot_filling,
+        legacy_heldout_dir=heldout_path,
+        check_legacy_leakage=check_legacy_leakage,
+    )
+
+    train_path = out_path / "phase3_train.jsonl"
+    val_path = out_path / "phase3_val.jsonl"
+    test_path = out_path / "phase3_test.jsonl"
+
+    split_paths = {
+        "train": train_path,
+        "val": val_path,
+        "test": test_path,
+    }
+    for sp, path in split_paths.items():
+        with path.open("w", encoding="utf-8") as f:
+            for r in splits[sp]:
+                f.write(json.dumps(r, ensure_ascii=False) + "\n")
+
+    all_records = splits["train"] + splits["val"] + splits["test"]
+    population_counts: dict[str, int] = {}
+    population_by_split: dict[str, dict[str, int]] = {"train": {}, "val": {}, "test": {}}
+    table_counts: dict[str, int] = {}
+    unique_templates_by_split: dict[str, int] = {}
+
+    for sp in ("train", "val", "test"):
+        tmpls: set[str] = set()
+        for r in splits[sp]:
+            pop = r["population"]
+            tbl = r["table"]
+            population_counts[pop] = population_counts.get(pop, 0) + 1
+            population_by_split[sp][pop] = population_by_split[sp].get(pop, 0) + 1
+            table_counts[tbl] = table_counts.get(tbl, 0) + 1
+            tmpls.add(r["ast_template"])
+        unique_templates_by_split[sp] = len(tmpls)
+
+    manifest = {
+        "dataset_name": "NL2SQL Student DB Dataset Phase 3",
+        "description": (
+            "Balanced 4-population Phase 3 NL2SQL candidate dataset covering varied projections, "
+            "ordering/superlatives, aggregations/GROUP BY/HAVING, and multi-table FK JOINs."
+        ),
+        "schema": SCHEMA_STR,
+        "slot_filling": use_slot_filling,
+        "total_examples": len(all_records),
+        "split_counts": {sp: len(splits[sp]) for sp in ("train", "val", "test")},
+        "unique_ast_templates_by_split": unique_templates_by_split,
+        "population_distribution": population_counts,
+        "population_by_split": population_by_split,
+        "table_distribution": table_counts,
+        "supported_sql_features": [
+            "SELECT", "JOIN ... ON", "COUNT", "AVG", "SUM", "MIN", "MAX",
+            "WHERE", "=", "!=", ">", "<", ">=", "<=", "AND", "OR",
+            "GROUP BY", "HAVING", "ORDER BY", "ASC", "DESC", "LIMIT",
+        ],
+    }
+
+    manifest_path = out_path / "phase3_manifest.json"
+    with manifest_path.open("w", encoding="utf-8") as f:
+        json.dump(manifest, f, indent=2, ensure_ascii=False)
+
+    print(
+        f"Generated Phase 3 dataset successfully: "
+        f"{train_path}, {val_path}, {test_path}, {manifest_path}"
+    )
+    return manifest
+
+
 if __name__ == "__main__":
-    generate()
+    parser = argparse.ArgumentParser(description="Generate NL2SQL Student DB dataset splits.")
+    parser.add_argument(
+        "--phase",
+        choices=["v1", "phase3"],
+        default="v1",
+        help="Dataset generation phase ('v1' for baseline 300-row splits, 'phase3' for 4-population candidate splits).",
+    )
+    parser.add_argument(
+        "--output-dir",
+        default=None,
+        help="Destination directory for JSONL splits (defaults to 'data' for v1, 'data/candidates' for phase3).",
+    )
+    parser.add_argument(
+        "--slot-filling",
+        action="store_true",
+        help="Apply paired typed literal slot extraction (<NUM_i>, <STR_i>). Enabled by default for phase3.",
+    )
+    parser.add_argument(
+        "--no-slot-filling",
+        action="store_true",
+        help="Disable paired typed literal slot extraction when running --phase phase3.",
+    )
+    args = parser.parse_args()
+    if args.phase == "phase3":
+        generate_phase3(
+            output_dir=args.output_dir or "data/candidates",
+            use_slot_filling=not args.no_slot_filling,
+        )
+    else:
+        generate(
+            output_dir=args.output_dir or "data",
+            use_slot_filling=args.slot_filling,
+        )
 

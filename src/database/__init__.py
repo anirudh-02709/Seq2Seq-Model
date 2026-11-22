@@ -1,5 +1,5 @@
 """
-Database package for MySQL connectivity and schema inspection (Milestone 4, Task 4.2).
+Database package for MySQL connectivity, schema inspection, and query execution.
 """
 
 from src.database.config import (

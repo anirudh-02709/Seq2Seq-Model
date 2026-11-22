@@ -124,7 +124,7 @@ class TestEvaluationAndBenchmark(unittest.TestCase):
 
         with patch.object(sys, "argv", ["run_benchmark.py"]):
             args = run_benchmark.parse_args()
-        self.assertEqual(args.checkpoint, "checkpoints/candidates/phase2_clean_best.pt")
+        self.assertEqual(args.checkpoint, "checkpoints/candidates/phase3_best.pt")
         self.assertEqual(args.decoding_mode, "schema_aware")
         self.assertEqual(args.beam_width, 5)
 

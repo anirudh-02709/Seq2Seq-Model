@@ -1,0 +1,246 @@
+/* ==============================================================================
+   NL2SQL Studio — Layout & Structural Architecture
+   ============================================================================== */
+
+.app-layout {
+  display: flex;
+  flex-direction: column;
+  min-height: 100vh;
+  max-width: 100%;
+  position: relative;
+}
+
+/* ==============================================================================
+   Sticky Top Application Header
+   ============================================================================== */
+.app-header {
+  height: var(--header-height);
+  background: rgba(18, 21, 31, 0.85);
+  border-bottom: 1px solid var(--border-default);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 20px;
+  z-index: 40;
+  position: sticky;
+  top: 0;
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+}
+
+.header-brand {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+
+.brand-icon-wrapper {
+  position: relative;
+  width: 34px;
+  height: 34px;
+  border-radius: var(--radius-md);
+  background: var(--primary-gradient);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: #ffffff;
+  box-shadow: 0 0 14px rgba(99, 102, 241, 0.4);
+  flex-shrink: 0;
+}
+
+.brand-title-group {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.brand-title {
+  font-size: 1.05rem;
+  font-weight: 700;
+  color: var(--text-primary);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  letter-spacing: -0.015em;
+  white-space: nowrap;
+}
+
+.studio-subtitle-badge {
+  font-size: 0.68rem;
+  padding: 2px 7px;
+  border-radius: var(--radius-sm);
+  background: rgba(99, 102, 241, 0.12);
+  color: #a5b4fc;
+  border: 1px solid rgba(99, 102, 241, 0.22);
+  font-weight: 500;
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+}
+
+.header-status-group {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
+}
+
+/* ==============================================================================
+   Main Dual-Panel Layout
+   ============================================================================== */
+.main-container {
+  display: flex;
+  flex: 1;
+  position: relative;
+  overflow: hidden;
+  max-width: 100%;
+  min-width: 0;
+}
+
+/* ==============================================================================
+   Wider Sidebar Panel (310px) with Independent Scrolling
+   ============================================================================== */
+.sidebar-panel {
+  width: var(--sidebar-width);
+  min-width: var(--sidebar-width);
+  max-width: var(--sidebar-width);
+  background-color: var(--bg-surface);
+  border-right: 1px solid var(--border-default);
+  display: flex;
+  flex-direction: column;
+  height: calc(100vh - var(--header-height));
+  position: sticky;
+  top: var(--header-height);
+  flex-shrink: 0;
+  transition: transform var(--transition-smooth), opacity var(--transition-fast);
+  z-index: 20;
+  overflow: hidden;
+}
+
+/* Sticky top zone within the sidebar */
+.sidebar-top-section {
+  display: flex;
+  flex-direction: column;
+  flex-shrink: 0;
+  background-color: var(--bg-surface);
+  border-bottom: 1px solid var(--border-subtle);
+  z-index: 5;
+}
+
+/* Independent scrollable table & entity list */
+.sidebar-content {
+  flex: 1 1 auto;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-height: 0;
+}
+
+/* Drawer overlay backdrop for mobile/tablet */
+.sidebar-backdrop {
+  display: none;
+  position: fixed;
+  inset: 0;
+  background: var(--bg-overlay);
+  backdrop-filter: blur(4px);
+  -webkit-backdrop-filter: blur(4px);
+  z-index: 15;
+}
+
+/* ==============================================================================
+   Main Central Content Area (Centered max-width ~960px, full height)
+   ============================================================================== */
+.content-area {
+  flex: 1;
+  padding: 24px 28px;
+  overflow-y: auto;
+  width: 100%;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  min-height: calc(100vh - var(--header-height));
+}
+
+.content-wrapper {
+  max-width: 960px;
+  width: 100%;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+  flex: 1;
+}
+
+/* ==============================================================================
+   Responsive Layout & Breakpoint Adjustments
+   ============================================================================== */
+@media (max-width: 960px) {
+  .sidebar-backdrop.active {
+    display: block;
+  }
+
+  .sidebar-panel {
+    position: fixed;
+    top: var(--header-height);
+    left: 0;
+    bottom: 0;
+    height: calc(100vh - var(--header-height));
+    z-index: 25;
+    box-shadow: var(--shadow-lg);
+    transform: translateX(0);
+  }
+
+  .sidebar-panel.collapsed {
+    transform: translateX(-100%);
+  }
+
+  .content-area {
+    padding: 18px 20px;
+  }
+}
+
+@media (max-width: 768px) {
+  .app-header {
+    height: auto;
+    min-height: var(--header-height);
+    padding: 10px 16px;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
+  .header-brand {
+    width: 100%;
+    justify-content: space-between;
+  }
+
+  .header-status-group {
+    width: 100%;
+    flex-wrap: wrap;
+    gap: 6px;
+    justify-content: flex-start;
+  }
+
+  .content-area {
+    padding: 14px 12px;
+    gap: 16px;
+  }
+}
+
+@media (max-width: 420px) {
+  .brand-title {
+    font-size: 0.95rem;
+  }
+  .studio-subtitle-badge {
+    font-size: 0.65rem;
+    padding: 2px 5px;
+  }
+  .sidebar-panel {
+    width: 290px;
+    min-width: 290px;
+  }
+}

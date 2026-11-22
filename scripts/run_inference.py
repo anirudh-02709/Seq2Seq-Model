@@ -42,7 +42,7 @@ def parse_args() -> argparse.Namespace:
         "--checkpoint",
         "-c",
         type=str,
-        default="checkpoints/candidates/phase2_clean_best.pt",
+        default="checkpoints/candidates/phase3_best.pt",
         help="Path to trained checkpoint file",
     )
     parser.add_argument(

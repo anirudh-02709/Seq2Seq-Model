@@ -1,5 +1,5 @@
 """
-Database Configuration Module for NL2SQL Project (Milestone 4, Task 4.2).
+Database Configuration Module for NL2SQL Project.
 
 Reads database connection settings from environment variables and optional .env files,
 ensuring credentials are never hardcoded and are masked in logging and string representations.
@@ -188,7 +188,7 @@ class DatabaseConfig:
         **overrides: Any,
     ) -> DatabaseConfig:
         """
-        Constructs DatabaseConfig for dedicated read-only SQL execution (Milestone 4, Task 4.4).
+        Constructs DatabaseConfig for dedicated read-only SQL execution.
 
         Reads MYSQL_EXEC_* environment variables with fallback to .env file.
         Strictly enforces least-privilege security:

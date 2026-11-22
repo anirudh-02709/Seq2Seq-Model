@@ -1,5 +1,5 @@
 """
-Database Connection Module for NL2SQL Project (Milestone 4, Task 4.2).
+Database Connection Module for NL2SQL Project.
 
 Manages MySQL database connections using PyMySQL with explicit error handling,
 context management for resource cleanup, and credential protection.

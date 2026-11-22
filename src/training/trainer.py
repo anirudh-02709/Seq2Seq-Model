@@ -22,7 +22,13 @@ import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader
 
-from src.data.tokenizer import DEFAULT_STUDENT_SCHEMA, EOS_IDX, PAD_IDX, NL2SQLTokenizer
+from src.data.tokenizer import (
+    DEFAULT_STUDENT_SCHEMA,
+    EOS_IDX,
+    PAD_IDX,
+    NL2SQLTokenizer,
+    rehydrate_slots,
+)
 from src.data.vocabulary import Vocabulary
 from src.models.decoder import Decoder
 from src.models.encoder import Encoder
@@ -62,6 +68,9 @@ class Trainer:
         seed: Optional[int] = None,
         batch_size: Optional[int] = None,
         config: Optional[dict[str, Any]] = None,
+        teacher_forcing_end: Optional[float] = None,
+        lr_scheduler: Optional[Any] = None,
+        use_lr_scheduler: bool = False,
     ) -> None:
         """
         Initializes the Trainer.
@@ -129,6 +138,18 @@ class Trainer:
 
         self.learning_rate = learning_rate
         self.clip_norm = clip_norm
+        self.teacher_forcing_start = teacher_forcing_ratio
+        if teacher_forcing_end is not None:
+            if isinstance(teacher_forcing_end, bool) or not isinstance(teacher_forcing_end, (int, float)):
+                raise TypeError(
+                    f"teacher_forcing_end must be a float or int, got {type(teacher_forcing_end).__name__}."
+                )
+            teacher_forcing_end = float(teacher_forcing_end)
+            if not (0.0 <= teacher_forcing_end <= 1.0):
+                raise ValueError(
+                    f"teacher_forcing_end must be between 0.0 and 1.0, got {teacher_forcing_end}."
+                )
+        self.teacher_forcing_end: Optional[float] = teacher_forcing_end
         self.teacher_forcing_ratio = teacher_forcing_ratio
         self.pad_idx = model.pad_idx
 
@@ -137,6 +158,20 @@ class Trainer:
             self.optimizer = optimizer
         else:
             self.optimizer = torch.optim.Adam(self.model.parameters(), lr=self.learning_rate)
+
+        # Optional LR scheduler
+        if lr_scheduler is not None:
+            self.lr_scheduler: Optional[Any] = lr_scheduler
+        elif use_lr_scheduler:
+            self.lr_scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
+                self.optimizer,
+                mode="min",
+                factor=0.5,
+                patience=6,
+                min_lr=1e-5,
+            )
+        else:
+            self.lr_scheduler = None
 
         # Loss function with ignore_index for target PAD tokens
         if criterion is not None:
@@ -165,6 +200,10 @@ class Trainer:
         self._ast_comparator = None
         self._sql_validator = None
 
+        enc_num_layers = int(getattr(model.encoder, "num_layers", 1))
+        dec_num_layers = int(getattr(model.decoder, "num_layers", enc_num_layers))
+        enc_bidirectional = bool(getattr(model.encoder, "bidirectional", False))
+
         # Populate config with model dimensions if not explicitly provided
         if config is None:
             self.config = {
@@ -173,6 +212,9 @@ class Trainer:
                 "embedding_dim": model.encoder.embedding_dim,
                 "hidden_dim": model.hidden_dim,
                 "attention_dim": model.decoder.attention_dim,
+                "num_layers": enc_num_layers,
+                "decoder_num_layers": dec_num_layers,
+                "bidirectional": enc_bidirectional,
                 "dropout": getattr(model.encoder, "dropout_p", 0.0),
                 "optimizer": type(self.optimizer).__name__,
                 "learning_rate": self.learning_rate,
@@ -183,6 +225,8 @@ class Trainer:
                 "min_em_delta": self.min_em_delta,
                 "min_loss_delta": self.min_loss_delta,
             }
+            if self.teacher_forcing_end is not None:
+                self.config["teacher_forcing_end"] = self.teacher_forcing_end
             if self.seed is not None:
                 self.config["seed"] = self.seed
             if self.batch_size is not None:
@@ -195,10 +239,16 @@ class Trainer:
             self.config.setdefault("embedding_dim", model.encoder.embedding_dim)
             self.config.setdefault("hidden_dim", model.hidden_dim)
             self.config.setdefault("attention_dim", model.decoder.attention_dim)
+            self.config.setdefault("num_layers", enc_num_layers)
+            self.config.setdefault("decoder_num_layers", dec_num_layers)
+            self.config.setdefault("bidirectional", enc_bidirectional)
+            self.config.setdefault("dropout", getattr(model.encoder, "dropout_p", 0.0))
             self.config.setdefault("optimizer", type(self.optimizer).__name__)
             self.config.setdefault("learning_rate", self.learning_rate)
             self.config.setdefault("clip_norm", self.clip_norm)
             self.config["teacher_forcing_ratio"] = self.teacher_forcing_ratio
+            if self.teacher_forcing_end is not None:
+                self.config.setdefault("teacher_forcing_end", self.teacher_forcing_end)
             self.config.setdefault("selection_metric", self.selection_metric)
             self.config.setdefault("early_stopping_patience", self.early_stopping_patience)
             self.config.setdefault("min_em_delta", self.min_em_delta)
@@ -389,10 +439,13 @@ class Trainer:
                     evaluated_sql = True
                     ast_comp = self._get_ast_comparator()
                     sql_validator = self._get_sql_validator()
-                    for gen_ids, ref_sql in zip(gen_batch, batch["sqls"]):
+                    slot_maps = batch.get("slot_maps")
+                    for idx_in_batch, (gen_ids, ref_sql) in enumerate(zip(gen_batch, batch["sqls"])):
                         trimmed = self._trim_sequence(gen_ids, eos_idx, self.pad_idx)
                         pred_tokens = self.tgt_vocab.to_tokens(trimmed)
                         pred_sql = self.tokenizer.detokenize_sql(pred_tokens).strip()
+                        if slot_maps and idx_in_batch < len(slot_maps) and slot_maps[idx_in_batch]:
+                            pred_sql = rehydrate_slots(pred_sql, slot_maps[idx_in_batch])
                         ref_clean = ref_sql.strip()
 
                         ast_res = ast_comp.compare(ref_sql=ref_clean, pred_sql=pred_sql)
@@ -560,6 +613,15 @@ class Trainer:
         no_improve_epochs = 0
 
         for epoch in range(1, epochs + 1):
+            if self.teacher_forcing_end is not None:
+                if epochs > 1:
+                    frac = (epoch - 1) / (epochs - 1)
+                    self.teacher_forcing_ratio = float(
+                        self.teacher_forcing_start + frac * (self.teacher_forcing_end - self.teacher_forcing_start)
+                    )
+                else:
+                    self.teacher_forcing_ratio = float(self.teacher_forcing_start)
+
             train_loss = self.train_epoch(epoch)
             val_loss, val_token_acc = self.evaluate()
 
@@ -588,6 +650,11 @@ class Trainer:
             current_lr = self.optimizer.param_groups[0]["lr"]
 
             is_best = self._is_checkpoint_improvement(val_em=val_em, val_loss=val_loss, epoch=epoch)
+            if self.lr_scheduler is not None:
+                if isinstance(self.lr_scheduler, torch.optim.lr_scheduler.ReduceLROnPlateau):
+                    self.lr_scheduler.step(val_loss)
+                else:
+                    self.lr_scheduler.step()
             epoch_metrics: dict[str, Any] = {
                 "epoch": epoch,
                 "train_loss": round(train_loss, 4),
@@ -755,12 +822,38 @@ class Trainer:
         )
         dropout = config.get("dropout", 0.0)
 
+        bidirectional = bool(
+            config["bidirectional"]
+            if "bidirectional" in config
+            else (
+                "encoder.out_proj.weight" in state_dict
+                or "encoder.gru.weight_hh_l0_reverse" in state_dict
+            )
+        )
+        if "num_layers" in config:
+            enc_num_layers = int(config["num_layers"])
+        else:
+            enc_num_layers = 0
+            while f"encoder.gru.weight_hh_l{enc_num_layers}" in state_dict:
+                enc_num_layers += 1
+            enc_num_layers = max(1, enc_num_layers)
+
+        if "decoder_num_layers" in config:
+            dec_num_layers = int(config["decoder_num_layers"])
+        else:
+            dec_num_layers = 0
+            while f"decoder.gru.weight_hh_l{dec_num_layers}" in state_dict:
+                dec_num_layers += 1
+            dec_num_layers = max(1, dec_num_layers)
+
         encoder = Encoder(
             input_dim=src_dim,
             embedding_dim=emb_dim,
             hidden_dim=hid_dim,
             pad_idx=src_vocab.pad_idx if src_vocab else PAD_IDX,
             dropout=dropout,
+            num_layers=enc_num_layers,
+            bidirectional=bidirectional,
         )
         decoder = Decoder(
             output_dim=tgt_dim,
@@ -769,6 +862,7 @@ class Trainer:
             attention_dim=attn_dim,
             pad_idx=tgt_vocab.pad_idx if tgt_vocab else PAD_IDX,
             dropout=dropout,
+            num_layers=dec_num_layers,
         )
         model = Seq2Seq(
             encoder=encoder,
@@ -782,4 +876,5 @@ class Trainer:
         model.to(target_device)
         model.src_vocab = src_vocab
         model.tgt_vocab = tgt_vocab
+        model.use_slot_filling = bool(config.get("use_slot_filling", False))
         return model, checkpoint_data, src_vocab, tgt_vocab

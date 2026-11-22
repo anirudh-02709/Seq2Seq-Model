@@ -1,5 +1,5 @@
 """
-FastAPI Application Factory and Lifecycle Management (Milestone 5.2).
+FastAPI Application Factory and Lifecycle Management.
 
 Features:
 - Application lifespan handler that initializes the Seq2Seq NL2SQL model once on startup.
@@ -25,7 +25,7 @@ from src.pipeline.orchestrator import NL2SQLPipeline
 logger = logging.getLogger("src.api.app")
 
 DEFAULT_CHECKPOINT_PATH = (
-    Path(__file__).resolve().parent.parent.parent / "checkpoints" / "candidates" / "phase2_clean_best.pt"
+    Path(__file__).resolve().parent.parent.parent / "checkpoints" / "candidates" / "phase3_best.pt"
 )
 DEFAULT_CORS_ORIGINS = [
     "http://localhost:5173",

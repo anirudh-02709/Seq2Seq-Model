@@ -1,5 +1,5 @@
 """
-SQL Validation and Read-Only Safety Layer for NL2SQL (Milestone 4, Task 4.3).
+SQL Validation and Read-Only Safety Layer for NL2SQL.
 
 This module provides dedicated, AST-based SQL inspection using SQLGlot with
 the MySQL dialect (read="mysql"). It enforces:
@@ -96,7 +96,16 @@ FORBIDDEN_FUNCTIONS: set[str] = {
     "schema",
 }
 
-# Aggregate functions outside current model training scope
+# Aggregate functions supported by the Phase 3 model and schema validator
+SUPPORTED_AGGREGATE_FUNCTIONS: set[str] = {
+    "count",
+    "sum",
+    "avg",
+    "min",
+    "max",
+}
+
+# All recognized aggregate functions (including those still outside model scope)
 AGGREGATE_FUNCTIONS: set[str] = {
     "count",
     "sum",
@@ -224,7 +233,8 @@ class SQLValidator:
     Inspects SQL queries using SQLGlot AST analysis to verify:
     - Syntactic validity under MySQL dialect.
     - Single-statement read-only execution.
-    - Conformance to model scope (SELECT, WHERE, comparisons, AND/OR, ORDER BY, LIMIT).
+    - Conformance to model scope (SELECT, JOIN ... ON, aggregates, WHERE, comparisons,
+      AND/OR, GROUP BY, HAVING, ORDER BY, LIMIT).
     - Database schema compatibility against target schema metadata.
     """
 
@@ -233,6 +243,7 @@ class SQLValidator:
         schema: Optional[Union[DatabaseSchemaMetadata, DatabaseSchemaInspector, dict[str, Any], str]] = None,
         enforce_scope: bool = True,
         enforce_model_scope: bool = True,
+        allow_joins_and_aggregations: bool = True,
     ) -> None:
         """
         Initializes the validator with an optional default schema and scope enforcement setting.
@@ -244,10 +255,13 @@ class SQLValidator:
                 Defaults to True because our immediate workflow validates model-generated SQL.
                 May be explicitly set to False only for manual/general SQL inspection; must NOT
                 be disabled for model-generated SQL.
+            allow_joins_and_aggregations: Whether to allow Phase 3 multi-table JOIN ... ON clauses,
+                supported aggregates (COUNT, AVG, SUM, MIN, MAX), GROUP BY, and HAVING.
         """
         self.default_schema = schema
         self.enforce_scope = enforce_scope
         self.enforce_model_scope = enforce_model_scope
+        self.allow_joins_and_aggregations = allow_joins_and_aggregations
 
     def validate(
         self,
@@ -255,6 +269,7 @@ class SQLValidator:
         schema: Optional[Union[DatabaseSchemaMetadata, DatabaseSchemaInspector, dict[str, Any], str]] = None,
         enforce_scope: Optional[bool] = None,
         enforce_model_scope: Optional[bool] = None,
+        allow_joins_and_aggregations: Optional[bool] = None,
     ) -> ValidationResult:
         """
         Validates an SQL query against syntax, read-only safety, scope, and schema rules.
@@ -264,12 +279,18 @@ class SQLValidator:
             schema: Optional schema metadata. Overrides default_schema if supplied.
             enforce_scope: Optional boolean overriding the instance general scope enforcement setting.
             enforce_model_scope: Optional boolean overriding the instance model scope enforcement setting.
+            allow_joins_and_aggregations: Optional boolean overriding Phase 3 JOIN/aggregate allowance.
 
         Returns:
             ValidationResult with detailed breakdown of validation checks.
         """
         should_enforce_scope = self.enforce_scope if enforce_scope is None else enforce_scope
         should_enforce_model_scope = self.enforce_model_scope if enforce_model_scope is None else enforce_model_scope
+        should_allow_phase3 = (
+            self.allow_joins_and_aggregations
+            if allow_joins_and_aggregations is None
+            else allow_joins_and_aggregations
+        )
         active_schema = schema if schema is not None else self.default_schema
 
         errors: list[str] = []
@@ -530,40 +551,81 @@ class SQLValidator:
 
         # -------------------------------------------------------------
         # Stage 4: Scope Boundaries Check
-        # Current parser-supported scope: SELECT, WHERE, comparisons, AND/OR, ORDER BY, LIMIT
-        # Out-of-scope: Aggregations, GROUP BY, HAVING, JOIN, multiple FROM tables, UNION, subqueries
-        # Supported single-table scope: SELECT, FROM, WHERE, ORDER BY, LIMIT
+        # Supported read-only scope: SELECT, JOIN ... ON, supported aggregates
+        # (COUNT, AVG, SUM, MIN, MAX), WHERE, comparisons, AND/OR, GROUP BY,
+        # HAVING, ORDER BY, LIMIT.
+        # Out-of-scope: Implicit comma joins, CROSS JOIN, unsupported aggregates,
+        # subqueries, UNION/set ops, window functions, DISTINCT.
         # -------------------------------------------------------------
         is_in_supported_scope = True
         out_of_scope_features: list[str] = []
 
         # 1. Aggregations
-        aggs = list(statement.find_all(exp.AggFunc))
+        seen_agg_ids: set[int] = set()
+        aggs: list[exp.Expression] = []
+        for node in statement.find_all(exp.AggFunc):
+            if id(node) not in seen_agg_ids:
+                seen_agg_ids.add(id(node))
+                aggs.append(node)
         for func in statement.find_all((exp.Func, exp.Anonymous)):
-            if self._get_function_names(func).intersection(AGGREGATE_FUNCTIONS):
+            if id(func) not in seen_agg_ids and self._get_function_names(func).intersection(AGGREGATE_FUNCTIONS):
+                seen_agg_ids.add(id(func))
                 aggs.append(func)
+
         if aggs:
             ast_details["has_aggregations"] = True
-            out_of_scope_features.append("Aggregations (COUNT, SUM, AVG, MIN, MAX)")
+            if not should_allow_phase3:
+                out_of_scope_features.append("Aggregations (COUNT, SUM, AVG, MIN, MAX)")
+            else:
+                unsupported_aggs = [
+                    agg for agg in aggs
+                    if not (
+                        isinstance(agg, exp.AggFunc)
+                        and self._get_function_names(agg).intersection(SUPPORTED_AGGREGATE_FUNCTIONS)
+                    )
+                ]
+                if unsupported_aggs:
+                    out_of_scope_features.append(
+                        "Unsupported aggregations (only COUNT, SUM, AVG, MIN, MAX are supported)"
+                    )
 
         # 2. GROUP BY
         groups = list(statement.find_all(exp.Group))
         if groups or statement.args.get("group") is not None:
             ast_details["has_group_by"] = True
-            out_of_scope_features.append("GROUP BY")
+            if not should_allow_phase3:
+                out_of_scope_features.append("GROUP BY")
 
         # 3. HAVING
         havings = list(statement.find_all(exp.Having))
         if havings or statement.args.get("having") is not None:
             ast_details["has_having"] = True
-            out_of_scope_features.append("HAVING")
+            if not should_allow_phase3:
+                out_of_scope_features.append("HAVING")
 
         # 4. Joins and Multi-Table FROM
         joins = list(statement.find_all(exp.Join))
         table_nodes = list(statement.find_all(exp.Table))
         if joins or len(table_nodes) > 1:
             ast_details["has_joins"] = True
-            out_of_scope_features.append("JOIN / Multi-table query")
+            if not should_allow_phase3:
+                out_of_scope_features.append("JOIN / Multi-table query")
+            else:
+                unsupported_joins = [
+                    j for j in joins
+                    if (
+                        j.args.get("on") is None
+                        or j.args.get("using") is not None
+                        or bool(j.args.get("method"))
+                        or ((j.kind or "").upper() not in {"", "INNER", "LEFT", "RIGHT"})
+                    )
+                ]
+                if unsupported_joins:
+                    out_of_scope_features.append(
+                        "Implicit comma cross-join or unsupported JOIN syntax (use explicit JOIN ... ON)"
+                    )
+                elif len(table_nodes) > 1 and not joins:
+                    out_of_scope_features.append("Multi-table query without explicit JOIN ... ON")
 
         # 5. Subqueries
         subqueries = list(statement.find_all(exp.Subquery))
@@ -590,7 +652,8 @@ class SQLValidator:
             msg = (
                 f"Query contains SQL features outside the general supported read-only scope: "
                 f"{', '.join(out_of_scope_features)}. Supported scope is limited to: "
-                "SELECT, WHERE, comparison operators, AND/OR, ORDER BY, and LIMIT."
+                "SELECT, JOIN ... ON, COUNT/AVG/SUM/MIN/MAX, WHERE, comparisons, AND/OR, "
+                "GROUP BY, HAVING, ORDER BY, and LIMIT."
             )
             if should_enforce_scope:
                 errors.append(msg)
@@ -599,7 +662,7 @@ class SQLValidator:
 
         # Model Scope Inspection (evaluating against the model's closed target vocabulary)
         # Features absent from model target vocabulary:
-        # LIKE, BETWEEN, IN, IS NULL/IS NOT NULL, NOT, Table Aliases, AS aliases, Functions
+        # LIKE, BETWEEN, IN, IS NULL/IS NOT NULL, NOT, Table Aliases, AS aliases, Scalar/Unsupported Functions
         is_in_model_scope = is_in_supported_scope
         out_of_model_scope_features: list[str] = list(out_of_scope_features)
 
@@ -620,6 +683,11 @@ class SQLValidator:
         actual_funcs = [
             f for f in statement.find_all((exp.Func, exp.Anonymous))
             if not isinstance(f, (exp.And, exp.Or))
+            and not (
+                should_allow_phase3
+                and isinstance(f, exp.AggFunc)
+                and bool(self._get_function_names(f).intersection(SUPPORTED_AGGREGATE_FUNCTIONS))
+            )
         ]
         if actual_funcs:
             out_of_model_scope_features.append("Function Calls")
@@ -631,8 +699,8 @@ class SQLValidator:
             if should_enforce_model_scope:
                 msg_model = (
                     f"Query contains features outside the trained Seq2Seq model vocabulary: "
-                    f"{', '.join(unique_model_features)}. The trained model supports only single-table "
-                    "SELECT queries with =, !=, <, <=, >, >=, AND, OR, ORDER BY, and LIMIT."
+                    f"{', '.join(unique_model_features)}. Supported queries cover SELECT, JOIN ... ON, "
+                    "COUNT/AVG/SUM/MIN/MAX, =, !=, <, <=, >, >=, AND, OR, GROUP BY, HAVING, ORDER BY, and LIMIT."
                 )
                 errors.append(msg_model)
             else:
@@ -822,6 +890,7 @@ def validate_sql(
     schema: Optional[Union[DatabaseSchemaMetadata, DatabaseSchemaInspector, dict[str, Any], str]] = None,
     enforce_scope: bool = True,
     enforce_model_scope: bool = True,
+    allow_joins_and_aggregations: bool = True,
 ) -> ValidationResult:
     """
     Functional convenience entry point for SQL validation.
@@ -834,9 +903,16 @@ def validate_sql(
             Defaults to True to guarantee that queries stay within the model's closed target vocabulary.
             Explicit opt-out (False) is reserved for future manual SQL testing and must NOT be used
             for model-generated SQL.
+        allow_joins_and_aggregations: Whether to allow Phase 3 multi-table JOIN ... ON clauses,
+            supported aggregates (COUNT, AVG, SUM, MIN, MAX), GROUP BY, and HAVING.
 
     Returns:
         ValidationResult object.
     """
-    validator = SQLValidator(schema=schema, enforce_scope=enforce_scope, enforce_model_scope=enforce_model_scope)
+    validator = SQLValidator(
+        schema=schema,
+        enforce_scope=enforce_scope,
+        enforce_model_scope=enforce_model_scope,
+        allow_joins_and_aggregations=allow_joins_and_aggregations,
+    )
     return validator.validate(sql)

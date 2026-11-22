@@ -23,11 +23,11 @@ from src.data.vocabulary import Vocabulary
 
 class Encoder(nn.Module):
     """
-    Unidirectional GRU-based Encoder for NL2SQL Seq2Seq model.
+    Configurable (Bidirectional) Multi-Layer GRU Encoder for NL2SQL Seq2Seq model.
 
     Converts variable-length source sequences (schema + question token IDs) into:
-    - encoder_outputs: dense representations for each time-step (for attention).
-    - hidden: the final hidden state of the sequence (for decoder initialization).
+    - encoder_outputs: projected representations `(batch_size, seq_len, hidden_dim)` for attention.
+    - hidden: bridged final hidden state `(num_layers, batch_size, hidden_dim)` for decoder initialization.
     """
 
     def __init__(
@@ -38,6 +38,8 @@ class Encoder(nn.Module):
         pad_idx: Optional[int] = None,
         dropout: float = 0.0,
         vocab: Optional[Vocabulary] = None,
+        num_layers: int = 2,
+        bidirectional: bool = True,
     ) -> None:
         """
         Initializes the Encoder.
@@ -45,10 +47,12 @@ class Encoder(nn.Module):
         Args:
             input_dim: Vocabulary size for source tokens. If None, derived from `vocab`.
             embedding_dim: Dimensionality of token embedding vectors.
-            hidden_dim: Dimensionality of GRU hidden state.
+            hidden_dim: Dimensionality of GRU hidden state per direction.
             pad_idx: Index of PAD token in source vocabulary. If None, derived from `vocab` or PAD_IDX.
-            dropout: Dropout probability applied to embeddings. Default: 0.0.
+            dropout: Dropout probability applied to embeddings and between stacked GRU layers. Default: 0.0.
             vocab: Optional Vocabulary object to obtain input_dim and pad_idx automatically.
+            num_layers: Number of stacked GRU layers (default: 2).
+            bidirectional: Whether to use a bidirectional GRU encoder with output/hidden projection (default: True).
         """
         super().__init__()
 
@@ -74,14 +78,21 @@ class Encoder(nn.Module):
         if not (0.0 <= dropout <= 1.0):
             raise ValueError(f"dropout must be between 0.0 and 1.0, got {dropout}.")
 
+        if not isinstance(num_layers, int) or isinstance(num_layers, bool) or num_layers < 1:
+            raise ValueError(f"num_layers must be a positive integer, got {num_layers}.")
+
         if pad_idx is None:
             pad_idx = PAD_IDX
 
         self.input_dim = input_dim
         self.embedding_dim = embedding_dim
         self.hidden_dim = hidden_dim
+        self.output_dim = hidden_dim
         self.pad_idx = pad_idx
         self.dropout_p = dropout
+        self.num_layers = num_layers
+        self.bidirectional = bool(bidirectional)
+        self.num_directions = 2 if self.bidirectional else 1
 
         # Layers
         self.embedding = nn.Embedding(
@@ -90,13 +101,21 @@ class Encoder(nn.Module):
             padding_idx=pad_idx,
         )
         self.dropout = nn.Dropout(p=dropout)
+        gru_dropout = dropout if self.num_layers > 1 else 0.0
         self.gru = nn.GRU(
             input_size=embedding_dim,
             hidden_size=hidden_dim,
-            num_layers=1,
+            num_layers=self.num_layers,
             batch_first=True,
-            bidirectional=False,
+            bidirectional=self.bidirectional,
+            dropout=gru_dropout,
         )
+        if self.bidirectional:
+            self.out_proj: Optional[nn.Linear] = nn.Linear(hidden_dim * 2, hidden_dim)
+            self.hidden_bridge: Optional[nn.Linear] = nn.Linear(hidden_dim * 2, hidden_dim)
+        else:
+            self.out_proj = None
+            self.hidden_bridge = None
 
     def forward(
         self,
@@ -157,7 +176,7 @@ class Encoder(nn.Module):
                 f"A sequence length in 'src_lengths' exceeds source sequence dimension ({src.size(1)})."
             )
 
-        _, seq_len = src.shape
+        batch_size, seq_len = src.shape
 
         # 1. Embedding lookup: (batch_size, seq_len) -> (batch_size, seq_len, embedding_dim)
         embedded = self.dropout(self.embedding(src))
@@ -174,15 +193,29 @@ class Encoder(nn.Module):
 
         # 3. GRU pass:
         # packed_outputs contains concatenated step outputs for unpadded tokens
-        # hidden has shape (1, batch_size, hidden_dim)
+        # hidden has shape (num_layers * num_directions, batch_size, hidden_dim)
         packed_outputs, hidden = self.gru(packed_embedded)
 
         # 4. Unpack and restore original batch sequence length
-        # outputs shape: (batch_size, seq_len, hidden_dim)
+        # outputs shape: (batch_size, seq_len, hidden_dim * num_directions)
         outputs, _ = pad_packed_sequence(
             packed_outputs,
             batch_first=True,
             total_length=seq_len,
         )
+
+        if self.bidirectional:
+            # Project bidirectional outputs (hidden_dim * 2 -> hidden_dim) and re-mask padding to 0
+            assert self.out_proj is not None and self.hidden_bridge is not None
+            outputs = self.out_proj(outputs)
+            valid_mask = (
+                torch.arange(seq_len, device=src.device).unsqueeze(0) < src_lengths.unsqueeze(1)
+            ).unsqueeze(-1)
+            outputs = outputs * valid_mask.to(outputs.dtype)
+
+            # Bridge per-layer forward/backward hidden states -> (num_layers, batch_size, hidden_dim)
+            hidden = hidden.view(self.num_layers, 2, batch_size, self.hidden_dim)
+            hidden = torch.cat([hidden[:, 0], hidden[:, 1]], dim=-1)
+            hidden = torch.tanh(self.hidden_bridge(hidden))
 
         return outputs, hidden

@@ -102,7 +102,11 @@ class TestTrainingPipeline(unittest.TestCase):
     def test_cli_defaults_and_teacher_forcing_validation(self) -> None:
         with patch.object(sys, "argv", ["train.py"]):
             args = train_script.parse_args()
-        self.assertEqual(args.teacher_forcing_ratio, 0.50)
+        self.assertEqual(args.teacher_forcing_ratio, 1.0)
+        self.assertEqual(args.teacher_forcing_end, 0.5)
+        self.assertEqual(args.num_layers, 2)
+        self.assertTrue(args.bidirectional)
+        self.assertTrue(args.use_slot_filling)
         self.assertEqual(args.selection_metric, "val_exact_match")
         self.assertEqual(args.early_stopping_patience, 20)
         self.assertEqual(Path(args.checkpoint_dir), Path("checkpoints"))
@@ -305,9 +309,60 @@ class TestTrainingPipeline(unittest.TestCase):
             self.assertTrue(torch.allclose(p1, p2, atol=1e-6))
 
         pipe = NL2SQLInferencePipeline.from_checkpoint(chk_path, device="cpu")
+        self.assertTrue(pipe.allow_joins_and_aggregations)
         with patch.object(pipe.model, "generate", wraps=pipe.model.generate) as spy_gen:
             _ = pipe.generate_sql("s_0 s_1", decoding_mode="greedy")
         self.assertEqual(spy_gen.call_count, 1)
+
+    def test_scheduled_tf_decay_and_legacy_1layer_checkpoint_compat(self) -> None:
+        # 1. Verify scheduled TF decay linearly transitions 1.0 -> 0.5 and saves 2-layer BiGRU config
+        trainer_2l = self._make_trainer(
+            teacher_forcing_ratio=1.0,
+            teacher_forcing_end=0.5,
+            use_lr_scheduler=True,
+            checkpoint_name="bi2l.pt",
+        )
+        hist = trainer_2l.fit(epochs=3, print_progress=False)
+        self.assertAlmostEqual(hist[0]["teacher_forcing_ratio"], 1.0, places=4)
+        self.assertAlmostEqual(hist[1]["teacher_forcing_ratio"], 0.75, places=4)
+        self.assertAlmostEqual(hist[2]["teacher_forcing_ratio"], 0.5, places=4)
+        m2, chk2, _, _ = Trainer.load_model_from_checkpoint(self.chk_dir / "bi2l.pt", device="cpu")
+        self.assertTrue(m2.encoder.bidirectional)
+        self.assertEqual(m2.encoder.num_layers, 2)
+        self.assertEqual(m2.decoder.num_layers, 2)
+        self.assertTrue(chk2["config"]["bidirectional"])
+        self.assertEqual(chk2["config"]["num_layers"], 2)
+
+        # 2. Verify legacy 1-layer unidirectional checkpoint WITHOUT num_layers/bidirectional in config
+        sv = Vocabulary()
+        sv.add_tokens([f"s_{i}" for i in range(12)])
+        tv = Vocabulary()
+        tv.add_tokens([f"t_{i}" for i in range(12)])
+        legacy_enc = Encoder(vocab=sv, embedding_dim=12, hidden_dim=16, num_layers=1, bidirectional=False)
+        legacy_dec = Decoder(vocab=tv, embedding_dim=12, hidden_dim=16, attention_dim=12, num_layers=1)
+        legacy_model = Seq2Seq(legacy_enc, legacy_dec, pad_idx=PAD_IDX, sos_idx=SOS_IDX, eos_idx=EOS_IDX, unk_idx=UNK_IDX)
+        legacy_path = self.chk_dir / "legacy_1layer.pt"
+        torch.save(
+            {
+                "epoch": 1,
+                "model_state_dict": legacy_model.state_dict(),
+                "config": {
+                    "source_vocab_size": len(sv),
+                    "target_vocab_size": len(tv),
+                    "embedding_dim": 12,
+                    "hidden_dim": 16,
+                    "attention_dim": 12,
+                    "dropout": 0.0,
+                },
+                "src_vocab": sv.to_dict(),
+                "tgt_vocab": tv.to_dict(),
+            },
+            legacy_path,
+        )
+        restored, _, _, _ = Trainer.load_model_from_checkpoint(legacy_path, device="cpu")
+        self.assertFalse(restored.encoder.bidirectional)
+        self.assertEqual(restored.encoder.num_layers, 1)
+        self.assertEqual(restored.decoder.num_layers, 1)
 
 
 if __name__ == "__main__":

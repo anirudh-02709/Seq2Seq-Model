@@ -33,9 +33,9 @@ const mockHealthData: HealthResponse = {
 
 const mockSchemaData: SchemaResponse = {
   database_name: 'nl2sql_student_db',
-  canonical_schema: 'students(student_id, name, age, department, cgpa)',
-  table_count: 1,
-  foreign_key_count: 0,
+  canonical_schema: 'students(student_id, name, age, department, cgpa) | courses(course_id, course_name, credits) | enrollments(enrollment_id, student_id, course_id, marks)',
+  table_count: 3,
+  foreign_key_count: 2,
   tables: {
     students: {
       table_name: 'students',
@@ -71,6 +71,47 @@ const mockSchemaData: SchemaResponse = {
       primary_keys: ['student_id'],
       foreign_keys: [],
     },
+    courses: {
+      table_name: 'courses',
+      columns: [
+        {
+          name: 'course_id',
+          data_type: 'int',
+          column_type: 'int',
+          is_nullable: false,
+          is_primary_key: true,
+          column_default: null,
+          extra: null,
+        },
+        {
+          name: 'course_name',
+          data_type: 'varchar',
+          column_type: 'varchar(100)',
+          is_nullable: false,
+          is_primary_key: false,
+          column_default: null,
+          extra: null,
+        },
+      ],
+      primary_keys: ['course_id'],
+      foreign_keys: [],
+    },
+    enrollments: {
+      table_name: 'enrollments',
+      columns: [
+        {
+          name: 'enrollment_id',
+          data_type: 'int',
+          column_type: 'int',
+          is_nullable: false,
+          is_primary_key: true,
+          column_default: null,
+          extra: null,
+        },
+      ],
+      primary_keys: ['enrollment_id'],
+      foreign_keys: [],
+    },
   },
 };
 
@@ -94,6 +135,30 @@ const mockGenerateSuccess: GenerateResponse = {
   stage_reached: 'execution_pending',
   can_execute: true,
   error: null,
+};
+
+const mockGenerateOutOfScope: GenerateResponse = {
+  question: 'Show all professors salary and bonuses',
+  schema: 'students(student_id, name, age, department, cgpa)',
+  generated_sql: '',
+  validation: {
+    is_valid: false,
+    is_syntax_valid: false,
+    is_permitted_read_only: false,
+    is_schema_compatible: false,
+    is_in_supported_scope: false,
+    is_in_model_scope: false,
+    normalized_sql: null,
+    raw_sql: null,
+    errors: ['Table professors does not exist in schema.'],
+    warnings: [],
+    ast_details: {},
+  },
+  stage_reached: 'scope_guard',
+  rejection_code: 'OUT_OF_SCHEMA',
+  rejection_reason: 'I can only answer questions about students, courses, and enrollments in this database.',
+  can_execute: false,
+  error: 'Question references entities outside the supported database schema.',
 };
 
 const mockGenerateInvalid: GenerateResponse = {
@@ -145,7 +210,7 @@ const mockExecuteEmpty: ExecuteResponse = {
   error: null,
 };
 
-describe('NL2SQL Frontend Full Integration Flow', () => {
+describe('NL2SQL Frontend Full Integration Flow (Single-Step Experience)', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     vi.mocked(api.getHealth).mockResolvedValue(mockHealthData);
@@ -155,7 +220,7 @@ describe('NL2SQL Frontend Full Integration Flow', () => {
   it('1. Renders application header and initial status indicators', async () => {
     render(<App />);
 
-    expect(screen.getByText('NL2SQL Assistant')).toBeInTheDocument();
+    expect(screen.getByText('NL2SQL Studio')).toBeInTheDocument();
 
     await waitFor(() => {
       expect(screen.getByText('Model Ready (cpu)')).toBeInTheDocument();
@@ -163,14 +228,15 @@ describe('NL2SQL Frontend Full Integration Flow', () => {
     });
   });
 
-  it('2. Fetches and renders database schema dynamically', async () => {
+  it('2. Fetches and renders database schema dynamically with all tables expanded', async () => {
     render(<App />);
 
     await waitFor(() => {
       expect(screen.getByText('students')).toBeInTheDocument();
       expect(screen.getByText('student_id')).toBeInTheDocument();
-      expect(screen.getByText('PK')).toBeInTheDocument();
-      expect(screen.getByText('cgpa')).toBeInTheDocument();
+      expect(screen.getByText('courses')).toBeInTheDocument();
+      expect(screen.getByText('enrollments')).toBeInTheDocument();
+      expect(screen.getAllByText('PK').length).toBeGreaterThan(0);
     });
   });
 
@@ -191,7 +257,6 @@ describe('NL2SQL Frontend Full Integration Flow', () => {
     const input = screen.getByTestId('question-input');
     fireEvent.change(input, { target: { value: '   ' } });
 
-    // Submit the form containing the input
     const form = input.closest('form')!;
     fireEvent.submit(form);
 
@@ -201,51 +266,31 @@ describe('NL2SQL Frontend Full Integration Flow', () => {
     });
   });
 
-  it('5. Generates SQL and displays AST validation badges', async () => {
+  it('5. Single-step question submission: calls generateSQL and executeSQL automatically in one step and renders results', async () => {
     vi.mocked(api.generateSQL).mockResolvedValueOnce(mockGenerateSuccess);
+    vi.mocked(api.executeSQL).mockResolvedValueOnce(mockExecuteSuccess);
     render(<App />);
 
-    // Wait for schema to load first
     await waitFor(() => expect(screen.getByText('students')).toBeInTheDocument());
 
     const input = screen.getByTestId('question-input');
     fireEvent.change(input, { target: { value: 'Show all students with CGPA above 8.5' } });
 
-    const generateBtn = screen.getByTestId('generate-button');
-    fireEvent.click(generateBtn);
+    const askBtn = screen.getByTestId('generate-button');
+    expect(askBtn).toHaveTextContent('Ask Database');
+    fireEvent.click(askBtn);
 
     await waitFor(() => {
-      expect(api.generateSQL).toHaveBeenCalledWith({
-        question: 'Show all students with CGPA above 8.5',
-        schema: 'students(student_id, name, age, department, cgpa)',
-      });
-      expect(screen.getByTestId('generated-sql-code')).toHaveTextContent(
-        'SELECT name, cgpa FROM students WHERE cgpa > 8.5'
-      );
-      expect(screen.getByTestId('validation-status-badge')).toHaveTextContent('✓ Validated');
+      expect(api.generateSQL).toHaveBeenCalledOnce();
+      expect(api.executeSQL).toHaveBeenCalledOnce();
+      expect(screen.getByTestId('results-section')).toBeInTheDocument();
+      expect(screen.getByText('Aarav Sharma')).toBeInTheDocument();
+      expect(screen.getByText('Priya Patel')).toBeInTheDocument();
+      expect(screen.getByText('2 rows')).toBeInTheDocument();
     });
   });
 
-  it('6. Blocks execution when generated query is invalid (e.g. DELETE query)', async () => {
-    vi.mocked(api.generateSQL).mockResolvedValueOnce(mockGenerateInvalid);
-    render(<App />);
-
-    await waitFor(() => expect(screen.getByText('students')).toBeInTheDocument());
-
-    const input = screen.getByTestId('question-input');
-    fireEvent.change(input, { target: { value: 'Delete all student records' } });
-
-    fireEvent.click(screen.getByTestId('generate-button'));
-
-    await waitFor(() => {
-      expect(screen.getByTestId('validation-status-badge')).toHaveTextContent('✗ Validation Blocked');
-      expect(screen.getByTestId('validation-error-banner')).toBeInTheDocument();
-      const executeBtn = screen.getByTestId('execute-sql-button');
-      expect(executeBtn).toBeDisabled();
-    });
-  });
-
-  it('7. Approves and executes valid query, displaying structured records', async () => {
+  it('6. View Generated SQL accordion is collapsed by default and expands on click', async () => {
     vi.mocked(api.generateSQL).mockResolvedValueOnce(mockGenerateSuccess);
     vi.mocked(api.executeSQL).mockResolvedValueOnce(mockExecuteSuccess);
     render(<App />);
@@ -257,26 +302,105 @@ describe('NL2SQL Frontend Full Integration Flow', () => {
     fireEvent.click(screen.getByTestId('generate-button'));
 
     await waitFor(() => {
-      expect(screen.getByTestId('execute-sql-button')).toBeEnabled();
+      expect(screen.getByTestId('results-section')).toBeInTheDocument();
     });
 
-    fireEvent.click(screen.getByTestId('execute-sql-button'));
+    const accordionToggle = screen.getByRole('button', { name: /view generated sql/i });
+    expect(accordionToggle).toHaveAttribute('aria-expanded', 'false');
+    expect(screen.queryByTestId('generated-sql-code')).not.toBeInTheDocument();
+
+    // Click to expand
+    fireEvent.click(accordionToggle);
+    expect(accordionToggle).toHaveAttribute('aria-expanded', 'true');
+    expect(screen.getByTestId('generated-sql-code')).toHaveTextContent(
+      'SELECT name, cgpa FROM students WHERE cgpa > 8.5'
+    );
+  });
+
+  it('7. Out-of-scope question shows friendly message listing 3 tables and does NOT call executeSQL', async () => {
+    vi.mocked(api.generateSQL).mockResolvedValueOnce(mockGenerateOutOfScope);
+    render(<App />);
+
+    await waitFor(() => expect(screen.getByText('students')).toBeInTheDocument());
+
+    const input = screen.getByTestId('question-input');
+    fireEvent.change(input, { target: { value: 'Show all professors salary and bonuses' } });
+    fireEvent.click(screen.getByTestId('generate-button'));
 
     await waitFor(() => {
-      expect(api.executeSQL).toHaveBeenCalledWith({
-        sql: 'SELECT name, cgpa FROM students WHERE cgpa > 8.5',
-        schema: 'students(student_id, name, age, department, cgpa)',
-        approved: true,
-        max_rows: 50,
-      });
-      expect(screen.getByTestId('results-section')).toBeInTheDocument();
-      expect(screen.getByText('Aarav Sharma')).toBeInTheDocument();
-      expect(screen.getByText('Priya Patel')).toBeInTheDocument();
-      expect(screen.getByText('2.15 ms')).toBeInTheDocument();
+      expect(api.generateSQL).toHaveBeenCalledOnce();
+      expect(api.executeSQL).not.toHaveBeenCalled();
+      expect(screen.getByTestId('out-of-scope-card')).toBeInTheDocument();
+      expect(screen.getByText(/can't answer that from this database/i)).toBeInTheDocument();
+      expect(screen.getByText(/students, courses, enrollments/i)).toBeInTheDocument();
     });
   });
 
-  it('8. Handles empty result set with clear informative message', async () => {
+  it('8. Invalid/unsafe query (e.g. DELETE) shows error banner and does NOT call executeSQL', async () => {
+    vi.mocked(api.generateSQL).mockResolvedValueOnce(mockGenerateInvalid);
+    render(<App />);
+
+    await waitFor(() => expect(screen.getByText('students')).toBeInTheDocument());
+
+    const input = screen.getByTestId('question-input');
+    fireEvent.change(input, { target: { value: 'Delete all student records' } });
+    fireEvent.click(screen.getByTestId('generate-button'));
+
+    await waitFor(() => {
+      expect(api.generateSQL).toHaveBeenCalledOnce();
+      expect(api.executeSQL).not.toHaveBeenCalled();
+      expect(screen.getByTestId('error-output-card')).toBeInTheDocument();
+      expect(screen.getByText('Forbidden statement type: expected SELECT, but got DELETE.')).toBeInTheDocument();
+    });
+  });
+
+  it('9. Clicking anything in the sidebar leaves the question input unchanged', async () => {
+    render(<App />);
+
+    await waitFor(() => expect(screen.getByText('students')).toBeInTheDocument());
+
+    const input = screen.getByTestId('question-input') as HTMLTextAreaElement;
+    fireEvent.change(input, { target: { value: 'Initial text' } });
+    expect(input.value).toBe('Initial text');
+
+    // Click on a column name while table is expanded
+    fireEvent.click(screen.getAllByText('student_id')[0]);
+    expect(input.value).toBe('Initial text');
+
+    // Click on a table header
+    fireEvent.click(screen.getByText('students'));
+    expect(input.value).toBe('Initial text');
+  });
+
+  it('10. The Foreign Key section is absent in the sidebar', async () => {
+    render(<App />);
+
+    await waitFor(() => expect(screen.getByText('students')).toBeInTheDocument());
+    expect(screen.queryByText(/foreign key/i)).not.toBeInTheDocument();
+  });
+
+  it('11. Technical pipeline stepper, slot badges, and green pills are not in document', async () => {
+    vi.mocked(api.generateSQL).mockResolvedValueOnce(mockGenerateSuccess);
+    vi.mocked(api.executeSQL).mockResolvedValueOnce(mockExecuteSuccess);
+    render(<App />);
+
+    await waitFor(() => expect(screen.getByText('students')).toBeInTheDocument());
+
+    const input = screen.getByTestId('question-input');
+    fireEvent.change(input, { target: { value: 'Show all students with CGPA above 8.5' } });
+    fireEvent.click(screen.getByTestId('generate-button'));
+
+    await waitFor(() => {
+      expect(screen.getByTestId('results-section')).toBeInTheDocument();
+    });
+
+    // Verify technical artifacts do not exist
+    expect(screen.queryByText('Pipeline Progress')).not.toBeInTheDocument();
+    expect(screen.queryByText('Slot Values')).not.toBeInTheDocument();
+    expect(screen.queryByText('✓ Validated')).not.toBeInTheDocument();
+  });
+
+  it('12. Handles empty result set with clear informative message', async () => {
     vi.mocked(api.generateSQL).mockResolvedValueOnce(mockGenerateSuccess);
     vi.mocked(api.executeSQL).mockResolvedValueOnce(mockExecuteEmpty);
     render(<App />);
@@ -288,45 +412,12 @@ describe('NL2SQL Frontend Full Integration Flow', () => {
     fireEvent.click(screen.getByTestId('generate-button'));
 
     await waitFor(() => {
-      expect(screen.getByTestId('execute-sql-button')).toBeEnabled();
-    });
-
-    fireEvent.click(screen.getByTestId('execute-sql-button'));
-
-    await waitFor(() => {
       expect(screen.getByTestId('empty-results-state')).toBeInTheDocument();
-      expect(screen.getByText('No records matched this query.')).toBeInTheDocument();
+      expect(screen.getByText('No matching records found. Try rephrasing your question.')).toBeInTheDocument();
     });
   });
 
-  it('9. Handles execution rejection error clearly without crashing', async () => {
-    vi.mocked(api.generateSQL).mockResolvedValueOnce(mockGenerateSuccess);
-    vi.mocked(api.executeSQL).mockRejectedValueOnce(
-      new Error('Permission denied: user does not have permission to access table.')
-    );
-    render(<App />);
-
-    await waitFor(() => expect(screen.getByText('students')).toBeInTheDocument());
-
-    const input = screen.getByTestId('question-input');
-    fireEvent.change(input, { target: { value: 'Show all students with CGPA above 8.5' } });
-    fireEvent.click(screen.getByTestId('generate-button'));
-
-    await waitFor(() => {
-      expect(screen.getByTestId('execute-sql-button')).toBeEnabled();
-    });
-
-    fireEvent.click(screen.getByTestId('execute-sql-button'));
-
-    await waitFor(() => {
-      expect(screen.getByTestId('execute-error-banner')).toBeInTheDocument();
-      expect(
-        screen.getByText(/Permission denied: user does not have permission/i)
-      ).toBeInTheDocument();
-    });
-  });
-
-  it('10. Sidebar can be toggled open and closed', async () => {
+  it('13. Sidebar can be toggled open and closed', async () => {
     render(<App />);
 
     await waitFor(() => expect(screen.getByText('students')).toBeInTheDocument());

@@ -20,9 +20,10 @@ describe('Individual Component Unit Tests', () => {
 
     it('renders title, model device, and database name', () => {
       render(<Header health={mockHealth} isLoading={false} onRefresh={vi.fn()} />);
-      expect(screen.getByText('NL2SQL Assistant')).toBeInTheDocument();
+      expect(screen.getByText('NL2SQL Studio')).toBeInTheDocument();
       expect(screen.getByText('Model Ready (cuda)')).toBeInTheDocument();
       expect(screen.getByText('MySQL Connected (test_db)')).toBeInTheDocument();
+      expect(screen.queryByText(/milestone 5/i)).not.toBeInTheDocument();
     });
 
     it('triggers refresh callback on button click', () => {
@@ -46,9 +47,9 @@ describe('Individual Component Unit Tests', () => {
   describe('SchemaExplorer Component', () => {
     const mockSchema: SchemaResponse = {
       database_name: 'test_db',
-      canonical_schema: 'users(id, email)',
-      table_count: 1,
-      foreign_key_count: 0,
+      canonical_schema: 'users(id, email) | enrollments(student_id, course_id)',
+      table_count: 2,
+      foreign_key_count: 1,
       tables: {
         users: {
           table_name: 'users',
@@ -58,6 +59,24 @@ describe('Individual Component Unit Tests', () => {
           ],
           primary_keys: ['id'],
           foreign_keys: [],
+        },
+        enrollments: {
+          table_name: 'enrollments',
+          columns: [
+            { name: 'student_id', data_type: 'int', column_type: 'int', is_nullable: false, is_primary_key: true, column_default: null, extra: null },
+            { name: 'course_id', data_type: 'int', column_type: 'int', is_nullable: false, is_primary_key: false, column_default: null, extra: null },
+          ],
+          primary_keys: ['student_id'],
+          foreign_keys: [
+            {
+              constraint_name: 'fk_student',
+              column_name: 'student_id',
+              referenced_table: 'students',
+              referenced_column: 'student_id',
+              update_rule: null,
+              delete_rule: null,
+            },
+          ],
         },
       },
     };
@@ -76,6 +95,14 @@ describe('Individual Component Unit Tests', () => {
       expect(onRetry).toHaveBeenCalledOnce();
     });
 
+    it('renders tables expanded by default with column names and PK badges', () => {
+      render(<SchemaExplorer schema={mockSchema} isLoading={false} error={null} onRetry={vi.fn()} />);
+      expect(screen.getByText('users')).toBeInTheDocument();
+      expect(screen.getByText('email')).toBeInTheDocument();
+      expect(screen.getByText('enrollments')).toBeInTheDocument();
+      expect(screen.getAllByText('PK').length).toBeGreaterThan(0);
+    });
+
     it('collapses and expands table columns on header click', () => {
       render(<SchemaExplorer schema={mockSchema} isLoading={false} error={null} onRetry={vi.fn()} />);
       expect(screen.getByText('email')).toBeInTheDocument();
@@ -88,12 +115,43 @@ describe('Individual Component Unit Tests', () => {
       fireEvent.click(screen.getByText('users'));
       expect(screen.getByText('email')).toBeInTheDocument();
     });
+
+    it('filters tables and columns using the search input', () => {
+      render(<SchemaExplorer schema={mockSchema} isLoading={false} error={null} onRetry={vi.fn()} />);
+      const searchInput = screen.getByPlaceholderText('Search tables or columns');
+      fireEvent.change(searchInput, { target: { value: 'email' } });
+
+      expect(screen.getByText('users')).toBeInTheDocument();
+      expect(screen.queryByText('enrollments')).not.toBeInTheDocument();
+    });
+
+    it('shows empty filter message when search does not match any table or column', () => {
+      render(<SchemaExplorer schema={mockSchema} isLoading={false} error={null} onRetry={vi.fn()} />);
+      const searchInput = screen.getByPlaceholderText('Search tables or columns');
+      fireEvent.change(searchInput, { target: { value: 'nonexistent_xyz' } });
+
+      expect(screen.getByText('No matching tables or columns')).toBeInTheDocument();
+    });
+
+    it('does NOT render any foreign key section', () => {
+      render(<SchemaExplorer schema={mockSchema} isLoading={false} error={null} onRetry={vi.fn()} />);
+      expect(screen.queryByText(/foreign key/i)).not.toBeInTheDocument();
+    });
   });
 
   // ==========================================================================
   // QueryInput Tests
   // ==========================================================================
   describe('QueryInput Component', () => {
+    it('renders header, subtext, and single Ask Database button', () => {
+      render(<QueryInput onGenerate={vi.fn()} isLoading={false} />);
+      expect(screen.getByText('Ask your database')).toBeInTheDocument();
+      expect(screen.getByText('Type a question in plain English. No SQL needed.')).toBeInTheDocument();
+      expect(screen.getByTestId('generate-button')).toHaveTextContent('Ask Database');
+      expect(screen.queryByText('Generate SQL')).not.toBeInTheDocument();
+      expect(screen.queryByText('Run Query on MySQL')).not.toBeInTheDocument();
+    });
+
     it('submits valid input when form is submitted', () => {
       const onGenerate = vi.fn();
       render(<QueryInput onGenerate={onGenerate} isLoading={false} />);
@@ -103,18 +161,28 @@ describe('Individual Component Unit Tests', () => {
       expect(onGenerate).toHaveBeenCalledWith('Show students');
     });
 
-    it('clicking an example pill populates input and triggers generate', () => {
+    it('renders exactly 4 sample question chips', () => {
+      render(<QueryInput onGenerate={vi.fn()} isLoading={false} />);
+      const chips = screen.getAllByRole('button').filter(btn => btn.classList.contains('sample-chip'));
+      expect(chips).toHaveLength(4);
+      expect(screen.getByText('Show all students in Computer Science')).toBeInTheDocument();
+      expect(screen.getByText('What is the average marks across all enrollments?')).toBeInTheDocument();
+      expect(screen.getByText('List the courses student 101 is enrolled in')).toBeInTheDocument();
+      expect(screen.getByText('Show instructors teaching student 101')).toBeInTheDocument();
+    });
+
+    it('clicking an example chip populates input and triggers submission', () => {
       const onGenerate = vi.fn();
       render(<QueryInput onGenerate={onGenerate} isLoading={false} />);
-      fireEvent.click(screen.getByText('Find courses with credits equal to 4'));
-      expect(onGenerate).toHaveBeenCalledWith('Find courses with credits equal to 4');
+      fireEvent.click(screen.getByText('Show all students in Computer Science'));
+      expect(onGenerate).toHaveBeenCalledWith('Show all students in Computer Science');
     });
 
     it('disables input and button when isLoading=true', () => {
       render(<QueryInput onGenerate={vi.fn()} isLoading={true} />);
       expect(screen.getByTestId('question-input')).toBeDisabled();
       expect(screen.getByTestId('generate-button')).toBeDisabled();
-      expect(screen.getByText('Translating...')).toBeInTheDocument();
+      expect(screen.getByText('Finding your answer...')).toBeInTheDocument();
     });
   });
 
@@ -123,9 +191,9 @@ describe('Individual Component Unit Tests', () => {
   // ==========================================================================
   describe('SQLPreview Component', () => {
     const mockValidGen: GenerateResponse = {
-      question: 'List courses',
-      schema: 'courses(id, name)',
-      generated_sql: 'SELECT * FROM courses',
+      question: 'List courses with credits > 4',
+      schema: 'courses(id, name, credits)',
+      generated_sql: 'SELECT * FROM courses WHERE credits > 4',
       validation: {
         is_valid: true,
         is_syntax_valid: true,
@@ -133,8 +201,8 @@ describe('Individual Component Unit Tests', () => {
         is_schema_compatible: true,
         is_in_supported_scope: true,
         is_in_model_scope: true,
-        normalized_sql: 'SELECT * FROM courses',
-        raw_sql: 'SELECT * FROM courses',
+        normalized_sql: 'SELECT * FROM courses WHERE credits > 4',
+        raw_sql: 'SELECT * FROM courses WHERE credits > 4',
         errors: [],
         warnings: [],
         ast_details: { statement_type: 'SELECT', tables: ['courses'] },
@@ -144,27 +212,48 @@ describe('Individual Component Unit Tests', () => {
       error: null,
     };
 
-    it('renders SQL code and allows execution when can_execute=true', () => {
-      const onExecute = vi.fn();
-      render(<SQLPreview generation={mockValidGen} onExecute={onExecute} isExecuting={false} />);
-      expect(screen.getByTestId('generated-sql-code')).toHaveTextContent('SELECT * FROM courses');
-      const runBtn = screen.getByTestId('execute-sql-button');
-      expect(runBtn).toBeEnabled();
-
-      fireEvent.click(runBtn);
-      expect(onExecute).toHaveBeenCalledWith('SELECT * FROM courses', 50);
+    it('renders accordion collapsed by default with View Generated SQL title', () => {
+      render(<SQLPreview generation={mockValidGen} onExecute={vi.fn()} isExecuting={false} />);
+      const toggle = screen.getByRole('button', { name: /view generated sql/i });
+      expect(toggle).toBeInTheDocument();
+      expect(toggle).toHaveAttribute('aria-expanded', 'false');
+      // SQL code container should not be visible when collapsed
+      expect(screen.queryByTestId('generated-sql-code')).not.toBeInTheDocument();
     });
 
-    it('disables execution button when can_execute=false and shows error banner', () => {
-      const mockInvalidGen: GenerateResponse = {
-        ...mockValidGen,
-        can_execute: false,
-        error: 'Multi-statement injection rejected',
-      };
-      render(<SQLPreview generation={mockInvalidGen} onExecute={vi.fn()} isExecuting={false} />);
+    it('expands on click and displays highlighted SQL code', () => {
+      render(<SQLPreview generation={mockValidGen} onExecute={vi.fn()} isExecuting={false} />);
+      const toggle = screen.getByRole('button', { name: /view generated sql/i });
+      fireEvent.click(toggle);
+
+      expect(toggle).toHaveAttribute('aria-expanded', 'true');
+      expect(screen.getByTestId('generated-sql-code')).toBeInTheDocument();
+      expect(screen.getByTestId('generated-sql-code')).toHaveTextContent('SELECT * FROM courses WHERE credits > 4');
+    });
+
+    it('does not render stepper or green AST pills', () => {
+      render(<SQLPreview generation={mockValidGen} onExecute={vi.fn()} isExecuting={false} />);
+      fireEvent.click(screen.getByRole('button', { name: /view generated sql/i }));
+
+      expect(screen.queryByText(/syntax valid/i)).not.toBeInTheDocument();
+      expect(screen.queryByText(/read only/i)).not.toBeInTheDocument();
+      expect(screen.queryByText(/schema compatible/i)).not.toBeInTheDocument();
+    });
+
+    it('allows toggling SQL edit mode and running custom SQL', () => {
+      const onExecute = vi.fn();
+      render(<SQLPreview generation={mockValidGen} onExecute={onExecute} isExecuting={false} />);
+      fireEvent.click(screen.getByRole('button', { name: /view generated sql/i }));
+
+      const editBtn = screen.getByText('✏️ Edit SQL');
+      fireEvent.click(editBtn);
+
+      const textarea = screen.getByLabelText('Editable SQL Query');
+      fireEvent.change(textarea, { target: { value: 'SELECT * FROM courses LIMIT 5' } });
+
       const runBtn = screen.getByTestId('execute-sql-button');
-      expect(runBtn).toBeDisabled();
-      expect(screen.getByTestId('validation-error-banner')).toHaveTextContent('Multi-statement injection rejected');
+      fireEvent.click(runBtn);
+      expect(onExecute).toHaveBeenCalledWith('SELECT * FROM courses LIMIT 5', 50);
     });
   });
 
@@ -172,7 +261,7 @@ describe('Individual Component Unit Tests', () => {
   // ResultsTable Tests
   // ==========================================================================
   describe('ResultsTable Component', () => {
-    it('renders dynamic headers, rows, and NULL cells properly', () => {
+    it('renders Results heading, row count badge, dynamic headers, and rows', () => {
       const mockResult: ExecuteResponse = {
         success: true,
         executed_sql: 'SELECT name, age FROM students',
@@ -189,10 +278,43 @@ describe('Individual Component Unit Tests', () => {
       };
 
       render(<ResultsTable result={mockResult} />);
+      expect(screen.getByText('Results')).toBeInTheDocument();
+      expect(screen.getByText('2 rows')).toBeInTheDocument();
       expect(screen.getByText('Aarav')).toBeInTheDocument();
       expect(screen.getByText('20')).toBeInTheDocument();
       expect(screen.getByText('NULL')).toBeInTheDocument();
-      expect(screen.getByText('1.84 ms')).toBeInTheDocument();
+    });
+
+    it('renders Download CSV button when rows are present', () => {
+      const mockResult: ExecuteResponse = {
+        success: true,
+        executed_sql: 'SELECT name FROM students',
+        columns: ['name'],
+        rows: [{ name: 'Aarav' }],
+        row_count: 1,
+        execution_time_ms: 1.5,
+        is_truncated: false,
+        warning: null,
+        error: null,
+      };
+      render(<ResultsTable result={mockResult} />);
+      expect(screen.getByText('Download CSV')).toBeInTheDocument();
+    });
+
+    it('renders empty result state when rows is empty', () => {
+      const mockEmpty: ExecuteResponse = {
+        success: true,
+        executed_sql: 'SELECT name FROM students WHERE age > 100',
+        columns: ['name'],
+        rows: [],
+        row_count: 0,
+        execution_time_ms: 0.8,
+        is_truncated: false,
+        warning: null,
+        error: null,
+      };
+      render(<ResultsTable result={mockEmpty} />);
+      expect(screen.getByText('No matching records found. Try rephrasing your question.')).toBeInTheDocument();
     });
 
     it('renders truncation alert when is_truncated=true', () => {

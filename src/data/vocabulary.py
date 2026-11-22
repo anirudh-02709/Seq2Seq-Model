@@ -23,10 +23,12 @@ from src.data.tokenizer import (
     PAD_IDX,
     PAD_TOKEN,
     SEP_TOKEN,
+    SLOT_TOKENS,
     SOS_IDX,
     SOS_TOKEN,
     UNK_IDX,
     UNK_TOKEN,
+    LiteralSlotExtractor,
     NL2SQLTokenizer,
 )
 
@@ -43,6 +45,7 @@ class Vocabulary:
         unk_token: str = UNK_TOKEN,
         sos_token: str = SOS_TOKEN,
         eos_token: str = EOS_TOKEN,
+        include_slot_tokens: bool = True,
     ) -> None:
         self.pad_token = pad_token
         self.unk_token = unk_token
@@ -53,9 +56,16 @@ class Vocabulary:
         self.idx2token: dict[int, str] = {}
         self.frequencies: Counter[str] = Counter()
 
-        # Initialize special tokens
+        # Initialize special tokens (preserving PAD=0, UNK=1, SOS=2, EOS=3 order)
         if special_tokens is None:
             special_tokens = list(DEFAULT_SPECIAL_TOKENS)
+        else:
+            special_tokens = list(special_tokens)
+
+        if include_slot_tokens:
+            for slot_tok in SLOT_TOKENS:
+                if slot_tok not in special_tokens:
+                    special_tokens.append(slot_tok)
 
         for token in special_tokens:
             self.add_token(token)
@@ -191,6 +201,7 @@ class Vocabulary:
         min_freq: int = 1,
         max_size: Optional[int] = None,
         special_tokens: Optional[List[str]] = None,
+        include_slot_tokens: bool = True,
     ) -> Vocabulary:
         """
         Constructs a Vocabulary from an iterable of token sequences.
@@ -200,11 +211,16 @@ class Vocabulary:
             min_freq: Minimum occurrences required for inclusion.
             max_size: Maximum vocabulary size (including special tokens).
             special_tokens: List of special tokens to initialize.
+            include_slot_tokens: Whether to pre-register ``<NUM_0..4>`` and
+                ``<STR_0..4>`` slot placeholders as reserved tokens.
             
         Returns:
             Initialized Vocabulary instance.
         """
-        vocab = cls(special_tokens=special_tokens)
+        vocab = cls(
+            special_tokens=special_tokens,
+            include_slot_tokens=include_slot_tokens,
+        )
         freq_counter: Counter[str] = Counter()
 
         for seq in token_sequences:
@@ -249,6 +265,7 @@ class Vocabulary:
             unk_token=data.get("unk_token", UNK_TOKEN),
             sos_token=data.get("sos_token", SOS_TOKEN),
             eos_token=data.get("eos_token", EOS_TOKEN),
+            include_slot_tokens=False,
         )
         vocab.token2idx = dict(data["token2idx"])
         vocab.idx2token = {int(k): v for k, v in data["idx2token"].items()}
@@ -279,6 +296,9 @@ def build_vocabularies(
     min_freq: int = 1,
     shared_vocab: bool = False,
     include_sep_token: bool = True,
+    include_slot_tokens: bool = True,
+    use_slot_filling: bool = False,
+    slot_extractor: Optional[LiteralSlotExtractor] = None,
 ) -> tuple[Vocabulary, Vocabulary]:
     """
     Builds encoder (source) and decoder (target) vocabularies exclusively from training records.
@@ -289,6 +309,11 @@ def build_vocabularies(
         min_freq: Minimum frequency threshold for tokens.
         shared_vocab: If True, builds a unified vocabulary across both encoder and decoder.
         include_sep_token: Whether to include SEP_TOKEN in special tokens.
+        include_slot_tokens: Whether to pre-register ``<NUM_0..4>`` and ``<STR_0..4>``
+            placeholder tokens as reserved tokens.
+        use_slot_filling: If True, runs paired slot extraction across question/SQL
+            pairs before building vocabularies.
+        slot_extractor: Optional custom :class:`LiteralSlotExtractor` instance.
         
     Returns:
         Tuple of (src_vocab, tgt_vocab).
@@ -299,15 +324,28 @@ def build_vocabularies(
     special_tokens = list(DEFAULT_SPECIAL_TOKENS)
     if include_sep_token and SEP_TOKEN not in special_tokens:
         special_tokens.append(SEP_TOKEN)
+    if include_slot_tokens:
+        for slot_tok in SLOT_TOKENS:
+            if slot_tok not in special_tokens:
+                special_tokens.append(slot_tok)
 
-    encoder_token_seqs: list[list[str]] = [
-        tokenizer.tokenize_encoder_record(r["schema"], r["question"])
-        for r in train_records
-    ]
-    decoder_token_seqs: list[list[str]] = [
-        tokenizer.tokenize_sql(r["sql"])
-        for r in train_records
-    ]
+    extractor = (
+        slot_extractor
+        if slot_extractor is not None
+        else (LiteralSlotExtractor() if use_slot_filling else None)
+    )
+
+    encoder_token_seqs: list[list[str]] = []
+    decoder_token_seqs: list[list[str]] = []
+    for record in train_records:
+        question = record["question"]
+        sql = record["sql"]
+        if extractor is not None:
+            question, sql, _ = extractor.extract_paired(question, sql)
+        encoder_token_seqs.append(
+            tokenizer.tokenize_encoder_record(record["schema"], question)
+        )
+        decoder_token_seqs.append(tokenizer.tokenize_sql(sql))
 
     if shared_vocab:
         combined_seqs = encoder_token_seqs + decoder_token_seqs
@@ -315,6 +353,7 @@ def build_vocabularies(
             combined_seqs,
             min_freq=min_freq,
             special_tokens=special_tokens,
+            include_slot_tokens=include_slot_tokens,
         )
         return shared, shared
 
@@ -322,11 +361,13 @@ def build_vocabularies(
         encoder_token_seqs,
         min_freq=min_freq,
         special_tokens=special_tokens,
+        include_slot_tokens=include_slot_tokens,
     )
     tgt_vocab = Vocabulary.build_from_tokens(
         decoder_token_seqs,
         min_freq=min_freq,
         special_tokens=special_tokens,
+        include_slot_tokens=include_slot_tokens,
     )
 
     return src_vocab, tgt_vocab

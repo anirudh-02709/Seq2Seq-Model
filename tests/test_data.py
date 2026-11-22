@@ -33,8 +33,23 @@ from src.data.dataset import (
     load_all_splits,
     load_jsonl_records,
 )
-from src.data.tokenizer import EOS_IDX, PAD_IDX, SEP_TOKEN, SOS_IDX, UNK_IDX, NL2SQLTokenizer, detokenize_sql
-from src.data.vocabulary import build_vocabularies
+from src.data.tokenizer import (
+    EOS_IDX,
+    NUM_SLOT_TOKENS,
+    PAD_IDX,
+    SEP_TOKEN,
+    SLOT_TOKENS,
+    SOS_IDX,
+    STR_SLOT_TOKENS,
+    UNK_IDX,
+    LiteralSlotExtractor,
+    NL2SQLTokenizer,
+    detokenize_sql,
+    extract_slots,
+    normalize_comparison_operators,
+    rehydrate_slots,
+)
+from src.data.vocabulary import Vocabulary, build_vocabularies
 from src.database.config import DatabaseConfig
 from src.database.executor import ExecutionResult, SQLExecutor
 from src.inference.pipeline import DEFAULT_STUDENT_SCHEMA
@@ -598,6 +613,239 @@ class TestAntiLeakageGate(unittest.TestCase):
             rep_data = json.loads(rep_p.read_text(encoding="utf-8"))
             self.assertEqual(rep_data["summary"]["gate_verdict"], "PASSED")
             self.assertEqual(rep_data["validation_audit"]["executed_count"], len(orig_recs) + 1)
+
+
+class TestStep1OperatorNormalizationAndSlotFilling(unittest.TestCase):
+    """Tests for symbolic operator normalization and typed literal slot-filling."""
+
+    def test_symbolic_operator_normalization_and_sql_preservation(self) -> None:
+        cases = [
+            ("GPA >= 8.5", "GPA greater than or equal to 8.5"),
+            ("marks <= 75.0", "marks less than or equal to 75.0"),
+            ("department != 'CSE'", "department not equal to 'CSE'"),
+            ("credits <> 3", "credits not equal to 3"),
+            ("GPA > 8.8", "GPA greater than 8.8"),
+            ("age < 21", "age less than 21"),
+            ("credits = 4", "credits equal to 4"),
+            ("Students in <STR_0> with GPA>8.8", "Students in <STR_0> with GPA greater than 8.8"),
+        ]
+        for raw, expected in cases:
+            self.assertEqual(normalize_comparison_operators(raw), expected)
+
+        # Ensure <SEP> and literal quotes containing operators are never mangled
+        combined = f"{DEFAULT_STUDENT_SCHEMA} {SEP_TOKEN} GPA > 8.8 and tag = '>'"
+        tok = NL2SQLTokenizer()
+        tokens = tok.tokenize_encoder(combined)
+        self.assertIn(SEP_TOKEN, tokens)
+        sep_idx = tokens.index(SEP_TOKEN)
+        self.assertEqual(
+            tokens[sep_idx + 1 :],
+            ["gpa", "greater", "than", "8.8", "and", "tag", "equal", "to", "'>'"],
+        )
+
+        # Train vocab with canonical English words + verify "GPA > 8.8" produces zero <UNK>
+        sample_train = [
+            {
+                "id": 1,
+                "schema": DEFAULT_STUDENT_SCHEMA,
+                "question": "List students with GPA greater than or equal to 8.8 and less than or equal to 9.0 not equal to 8.9",
+                "sql": "SELECT * FROM students WHERE cgpa > 8.8",
+            }
+        ]
+        src_vocab, _ = build_vocabularies(sample_train, tokenizer=tok, use_slot_filling=True)
+        q_masked, _ = extract_slots("GPA > 8.8")
+        encoded_tokens = tok.tokenize_encoder_record(DEFAULT_STUDENT_SCHEMA, q_masked)
+        self.assertEqual(encoded_tokens[-4:], ["gpa", "greater", "than", "<NUM_0>"])
+        encoded_ids = src_vocab.to_indices(encoded_tokens)
+        self.assertNotIn(UNK_IDX, encoded_ids)
+
+        # SQL target tokenization keeps all symbolic operators and slots intact
+        sql = "SELECT * FROM students WHERE department != 'CSE' AND cgpa >= <NUM_0> AND age <= 22 AND rank <> 1 AND a > 0 AND b < 9 AND c = <STR_0>"
+        sql_toks = tok.tokenize_sql(sql)
+        for expected_tok in ("!=", ">=", "<=", "<>", ">", "<", "=", "<NUM_0>", "<STR_0>", "'CSE'"):
+            self.assertIn(expected_tok, sql_toks)
+
+    def test_vocabulary_preserves_reserved_slot_tokens_under_min_freq(self) -> None:
+        vocab = Vocabulary.build_from_tokens([["select", "from"]], min_freq=100)
+        self.assertEqual(vocab.pad_idx, PAD_IDX)
+        self.assertEqual(vocab.unk_idx, UNK_IDX)
+        self.assertEqual(vocab.sos_idx, SOS_IDX)
+        self.assertEqual(vocab.eos_idx, EOS_IDX)
+        for slot_tok in SLOT_TOKENS:
+            self.assertIn(slot_tok, vocab)
+            self.assertNotEqual(vocab[slot_tok], UNK_IDX)
+        self.assertEqual(len(NUM_SLOT_TOKENS), 5)
+        self.assertEqual(len(STR_SLOT_TOKENS), 5)
+
+    def test_literal_slot_extractor_and_rehydration_roundtrip(self) -> None:
+        extractor = LiteralSlotExtractor()
+
+        masked_q, slot_map = extractor.extract_slots("Students in 'CSE' with cgpa > 8.8")
+        self.assertEqual(masked_q, "Students in <STR_0> with cgpa > <NUM_0>")
+        self.assertEqual(slot_map, {"<STR_0>": "'CSE'", "<NUM_0>": "8.8"})
+
+        rehydrated = rehydrate_slots(
+            "SELECT * FROM students WHERE department = <STR_0> AND cgpa > <NUM_0>",
+            slot_map,
+        )
+        self.assertEqual(
+            rehydrated,
+            "SELECT * FROM students WHERE department = 'CSE' AND cgpa > 8.8",
+        )
+
+        # Double-quoted literals normalize to SQL single quotes
+        mq_dq, sm_dq = extractor.extract_slots('Students in "CSE" aged 20')
+        self.assertEqual(mq_dq, "Students in <STR_0> aged <NUM_0>")
+        self.assertEqual(sm_dq, {"<STR_0>": "'CSE'", "<NUM_0>": "20"})
+
+        # 'Semester 5' and 'Semester 6' must not split into 'Semester <NUM_0>'
+        mq_sem, sm_sem = extractor.extract_slots("Enrollments in Semester 5 with marks >= 90.0")
+        self.assertEqual(mq_sem, "Enrollments in <STR_0> with marks >= <NUM_0>")
+        self.assertEqual(sm_sem, {"<STR_0>": "'Semester 5'", "<NUM_0>": "90.0"})
+
+        # Multi-word schema entities and case-sensitive uppercase 'ME' vs pronoun 'me'
+        mq_ent, sm_ent = extractor.extract_slots(
+            "Show me ME and Computer Science courses in Database Management Systems and sixth semester"
+        )
+        self.assertEqual(
+            mq_ent,
+            "Show me <STR_0> and <STR_1> courses in <STR_2> and <STR_3>",
+        )
+        self.assertEqual(
+            sm_ent,
+            {
+                "<STR_0>": "'ME'",
+                "<STR_1>": "'CSE'",
+                "<STR_2>": "'Database Management Systems'",
+                "<STR_3>": "'Semester 6'",
+            },
+        )
+
+        # Repeated identical literals reuse the same slot index
+        mq_dup, sm_dup = extractor.extract_slots("Compare cgpa 8.8 and 8.8 in CSE vs 'CSE'")
+        self.assertEqual(mq_dup, "Compare cgpa <NUM_0> and <NUM_0> in <STR_0> vs <STR_0>")
+        self.assertEqual(sm_dup, {"<NUM_0>": "8.8", "<STR_0>": "'CSE'"})
+
+    def test_paired_dataset_slot_alignment_eliminates_unseen_literal_unk(self) -> None:
+        extractor = LiteralSlotExtractor()
+        mq, ms, smap = extractor.extract_paired(
+            "List top student in Computer Science with cgpa >= 8.8",
+            "SELECT * FROM students WHERE department = 'CSE' AND cgpa >= 8.8 LIMIT 1",
+        )
+        self.assertEqual(mq, "List top student in <STR_0> with cgpa >= <NUM_0>")
+        self.assertEqual(ms, "SELECT * FROM students WHERE department = <STR_0> AND cgpa >= <NUM_0> LIMIT 1")
+        self.assertEqual(
+            rehydrate_slots(ms, smap),
+            "SELECT * FROM students WHERE department = 'CSE' AND cgpa >= 8.8 LIMIT 1",
+        )
+
+        train_recs = [
+            {
+                "id": 1,
+                "schema": DEFAULT_STUDENT_SCHEMA,
+                "question": "List students in 'CSE' with cgpa > 7.5 limit 5",
+                "sql": "SELECT * FROM students WHERE department = 'CSE' AND cgpa > 7.5 LIMIT 5",
+            },
+            {
+                "id": 2,
+                "schema": DEFAULT_STUDENT_SCHEMA,
+                "question": "Find courses named 'Database Management Systems' in Semester 5",
+                "sql": "SELECT * FROM courses WHERE course_name = 'Database Management Systems'",
+            },
+        ]
+        # Evaluation record uses completely unseen numeric & string literals
+        val_recs = [
+            {
+                "id": 3,
+                "schema": DEFAULT_STUDENT_SCHEMA,
+                "question": "List students in 'ISE' with cgpa > 9.85 limit 42",
+                "sql": "SELECT * FROM students WHERE department = 'ISE' AND cgpa > 9.85 LIMIT 42",
+            }
+        ]
+
+        src_vocab, tgt_vocab = build_vocabularies(train_recs, use_slot_filling=True)
+        val_ds = NL2SQLDataset(
+            val_recs,
+            src_vocab=src_vocab,
+            tgt_vocab=tgt_vocab,
+            use_slot_filling=True,
+        )
+        item = val_ds[0]
+        self.assertEqual(item["masked_question"], "List students in <STR_0> with cgpa > <NUM_0> limit <NUM_1>")
+        self.assertEqual(item["masked_sql"], "SELECT * FROM students WHERE department = <STR_0> AND cgpa > <NUM_0> LIMIT <NUM_1>")
+        self.assertNotIn(UNK_IDX, item["decoder_target_ids"].tolist())
+        self.assertEqual(rehydrate_slots(item["masked_sql"], item["slot_map"]), val_recs[0]["sql"])
+
+        collated = NL2SQLCollator()([item])
+        self.assertEqual(collated["slot_maps"], [{"<STR_0>": "'ISE'", "<NUM_0>": "9.85", "<NUM_1>": "42"}])
+
+    def test_phase3_dataset_generator_balanced_slot_filled_and_disjoint(self) -> None:
+        from scripts.generate_dataset import build_phase3_records, generate_phase3
+        from src.data.tokenizer import DEFAULT_STUDENT_SCHEMA
+        from src.validation.validator import SQLValidator
+
+        # detokenize_sql keeps SQL function names tightly bound to '(' for MySQL 8
+        self.assertEqual(
+            detokenize_sql(["SELECT", "COUNT", "(", "*", ")", "FROM", "students"]),
+            "SELECT COUNT(*) FROM students",
+        )
+        self.assertEqual(
+            detokenize_sql([
+                "SELECT", "department", ",", "AVG", "(", "cgpa", ")",
+                "FROM", "students", "GROUP", "BY", "department",
+                "HAVING", "COUNT", "(", "*", ")", ">", "<NUM_0>",
+            ]),
+            "SELECT department, AVG(cgpa) FROM students GROUP BY department HAVING COUNT(*) > <NUM_0>",
+        )
+
+        splits = build_phase3_records(use_slot_filling=True, check_legacy_leakage=False)
+        self.assertEqual(len(splits["train"]), 1800)
+        self.assertEqual(len(splits["val"]), 300)
+        self.assertEqual(len(splits["test"]), 300)
+
+        # Population balance 20% / 20% / 20% / 40%
+        validator = SQLValidator(schema=DEFAULT_STUDENT_SCHEMA, enforce_model_scope=True)
+        ast_sets: dict[str, set[str]] = {}
+        q_sets: dict[str, set[str]] = {}
+
+        for sp_name, rows in splits.items():
+            pops: dict[str, int] = {}
+            ast_sets[sp_name] = set()
+            q_sets[sp_name] = set()
+            for r in rows:
+                pops[r["population"]] = pops.get(r["population"], 0) + 1
+                ast_sets[sp_name].add(mask_sql_literals(r["raw_sql"]))
+                q_sets[sp_name].add(r["raw_question"].lower().strip())
+                self.assertEqual(rehydrate_slots(r["sql"], r["slot_map"]), r["raw_sql"])
+                vres = validator.validate(r["raw_sql"])
+                self.assertTrue(vres.is_valid, f"Invalid Phase 3 gold SQL {r['raw_sql']}: {vres.errors}")
+            total = len(rows)
+            self.assertAlmostEqual(pops["single_table_filter_projection"] / total, 0.20, places=2)
+            self.assertAlmostEqual(pops["ordering_topk_superlatives"] / total, 0.20, places=2)
+            self.assertAlmostEqual(pops["aggregations_grouping"] / total, 0.20, places=2)
+            self.assertAlmostEqual(pops["multitable_fk_joins"] / total, 0.40, places=2)
+
+        self.assertEqual(ast_sets["train"] & ast_sets["val"], set())
+        self.assertEqual(ast_sets["train"] & ast_sets["test"], set())
+        self.assertEqual(ast_sets["val"] & ast_sets["test"], set())
+        self.assertEqual(q_sets["train"] & q_sets["val"], set())
+        self.assertEqual(q_sets["train"] & q_sets["test"], set())
+        self.assertEqual(q_sets["val"] & q_sets["test"], set())
+
+        # End-to-end file generation into temp directory + NL2SQLDataset loading
+        with tempfile.TemporaryDirectory() as tmpdir:
+            manifest = generate_phase3(output_dir=tmpdir, use_slot_filling=True, check_legacy_leakage=False)
+            self.assertEqual(manifest["total_examples"], 2400)
+            self.assertTrue((Path(tmpdir) / "phase3_train.jsonl").is_file())
+            self.assertTrue((Path(tmpdir) / "phase3_val.jsonl").is_file())
+            self.assertTrue((Path(tmpdir) / "phase3_test.jsonl").is_file())
+            self.assertTrue((Path(tmpdir) / "phase3_manifest.json").is_file())
+
+            tr_recs = load_jsonl_records(Path(tmpdir) / "phase3_train.jsonl")
+            te_recs = load_jsonl_records(Path(tmpdir) / "phase3_test.jsonl")
+            src_v, tgt_v = build_vocabularies(tr_recs, use_slot_filling=False)
+            ds_te = NL2SQLDataset(te_recs, src_vocab=src_v, tgt_vocab=tgt_v, use_slot_filling=False)
+            self.assertEqual(len(ds_te), 300)
 
 
 if __name__ == "__main__":
