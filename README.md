@@ -7,12 +7,12 @@ An end-to-end Natural Language to SQL (NL2SQL) translation, safety validation, a
 ## 1. Key Capabilities & Architecture
 
 - **2-Layer BiGRU + Bahdanau Attention (`src/models/`):**
-  - **Encoder:** 2-layer Bidirectional GRU (`embedding_dim=128`, `hidden_dim=256`, `dropout=0.1`) with dynamic sequence packing (`pack_padded_sequence` / `pad_packed_sequence`).
+  - **Encoder:** 2-layer Bidirectional GRU (`embedding_dim=128`, `hidden_dim=256`, `dropout=0.35`) with dynamic sequence packing (`pack_padded_sequence` / `pad_packed_sequence`).
   - **Attention:** Bahdanau additive attention projecting concatenated bidirectional encoder representations into a context alignment vector.
   - **Decoder:** 2-layer GRU with attention-context concatenation and linear projection over target vocabulary.
 
 - **Symbolic Comparison Operator Normalization (`src/data/tokenizer.py`):**
-  - Pre-normalizes conversational phrasing (e.g., "at least", "greater than or equal to", "no fewer than", "strictly below") into canonical symbolic SQL comparison operators (`>=`, `<=`, `>`, `<`, `!=`, `=`).
+  - Normalizes symbolic comparison operators in user questions (`>=`, `<=`, `!=`, `<>`, `>`, `<`, `==`, `=`) into canonical English phrases (`"greater than or equal to"`, `"less than or equal to"`, `"not equal to"`, `"greater than"`, `"less than"`, `"equal to"`) present in `src_vocab`, while preserving quoted literals and bracketed special/slot tokens (`<SEP>`, `<NUM_0>`, `<STR_0>`) verbatim.
 
 - **Literal Slot-Filling & Re-hydration (`src/data/slot_filling.py`):**
   - Deterministically extracts numeric and string literals into typed slot tokens (`<NUM_0>`..`<NUM_4>`, `<STR_0>`..`<STR_4>`), abstracting away out-of-vocabulary entities during translation.
@@ -47,7 +47,7 @@ Natural Language Question + Database Schema
      • Rejects out-of-schema entities (instructors, salaries) with friendly explanation
   │
   ▼  2. Slot Extraction & Operator Normalization (src/data/slot_filling.py)
-     • Normalizes operators ("at least" -> ">=")
+     • Normalizes symbolic operators (">=" -> "greater than or equal to")
      • Masks literals into typed tokens (<NUM_0>, <STR_0>)
   │
   ▼  3. Neural Seq2Seq Translation (src/models/ + src/inference/)
@@ -84,7 +84,7 @@ Natural Language Question + Database Schema
 ├── .gitignore                                 # Git exclusion rules
 ├── src/                                       # Core application & ML packages
 │   ├── api/                                   # FastAPI app, route handlers, Pydantic schemas
-│   ├── data/                                  # Tokenizer, vocabulary, dataset collator, slot filling
+│   ├── data/                                  # Tokenizer, vocabulary, dataset collator, slot filling, hygiene gate
 │   ├── database/                              # MySQL connection, schema inspector, read-only executor
 │   ├── evaluation/                            # ASTComparator & ExecutionComparator
 │   ├── inference/                             # NL2SQLInferencePipeline & ConstrainedSchemaDecoder
@@ -193,13 +193,24 @@ Open `http://127.0.0.1:5173`.
 
 All checkpoints are self-contained with embedded vocabulary, model hyperparameters, and architecture configuration.
 
-### Performance Summary
+### Performance Summary (Clean Retrained `phase3_best.pt`)
+
+Evaluated on live MySQL 8.0 (`nl2sql_student_db`) with `decoding_mode="schema_aware"`, `beam_width=5`, and `length_penalty_alpha=0.6` (see `DIAGNOSTIC_ACCURACY_REPORT_PHASE3.md` for the full paired comparison against the legacy tagged checkpoint).
 
 | Split / Benchmark | Total Queries | Execution Accuracy | Exact Match (EM) | SQL Syntax Validity | Schema Compatibility |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| **Phase 3 Test (`phase3_test.jsonl`)** | 300 | **51.0%** (153/300) | **48.0%** (144/300) | **100.0%** | **100.0%** |
-| **Phase 2 Benchmark (`benchmark_eval.jsonl`)** | 80 | **18.75%** (15/80) | **17.50%** (14/80) | **100.0%** | **100.0%** |
-| **Legacy Test (`test.jsonl`)** | 45 | **37.78%** (17/45) | **33.33%** (15/45) | **100.0%** | **100.0%** |
+| **Clean Phase 3 Test (`phase3_test.jsonl`)** | 300 | **60.67%** (182/300) | **57.67%** (173/300) | **100.0%** | **100.0%** |
+| **20-Sample Diagnostic Probe (`T1-1..T4-5`)** | 20 | **80.00%** (16/20) | **65.00%** (13/20) | **100.0%** | **100.0%** |
+| **Legacy Test (`data/test.jsonl`)** | 45 | **33.33%** (15/45) | **31.11%** (14/45) | **100.0%** | **100.0%** |
+| **Legacy Benchmark (`data/benchmark_eval.jsonl`)** | 80 | **15.00%** (12/80) | **15.00%** (12/80) | **100.0%** | **100.0%** |
+
+- **Clean `phase3_test.jsonl` Per-Population Execution Accuracy:**
+  - Aggregations & Grouping: **76.67%** EX (46/60)
+  - Single-Table Filters & Projections: **71.67%** EX (43/60)
+  - Multi-Table FK Joins: **54.17%** EX (65/120)
+  - Ordering / Top-K / Superlatives: **46.67%** EX (28/60)
+- **Safety & Validity (all 445 evaluated queries):** **0** syntax errors, **0** schema hallucinations, **0** literal mismatches.
+- **Vocabulary & Dataset Hygiene:** `src_vocab = 319`, `tgt_vocab = 71`; `DatasetHygieneGate` enforced with **0** violations across all **2,400** Phase 3 records (`1,800` train / `300` val / `300` test).
 
 ---
 
@@ -223,14 +234,21 @@ python scripts/run_benchmark.py \
 ```bash
 python scripts/train.py \
   --train_file data/candidates/phase3_train.jsonl \
+  --val_file data/candidates/phase3_val.jsonl \
+  --num_layers 2 \
+  --bidirectional \
+  --dropout 0.35 \
+  --use_slot_filling \
+  --teacher_forcing_ratio 1.0 \
+  --teacher_forcing_end 0.5 \
   --epochs 60 \
-  --batch_size 16 \
-  --teacher_forcing_ratio 0.50
+  --early_stopping_patience 18 \
+  --batch_size 16
 ```
 
 ### Full Automated Test Verification
 ```bash
-# Run backend test suite
+# Run backend test suite (83 tests passing)
 python -m unittest discover -s tests -v
 
 # Run frontend test suite

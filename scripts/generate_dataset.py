@@ -18,6 +18,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from scripts.phase3_catalog import build_phase3_records
+from src.data.hygiene import DatasetHygieneGate
 from src.data.tokenizer import DEFAULT_STUDENT_SCHEMA, LiteralSlotExtractor
 
 SCHEMA_STR = DEFAULT_STUDENT_SCHEMA
@@ -569,6 +570,22 @@ def generate_phase3(
         legacy_heldout_dir=heldout_path,
         check_legacy_leakage=check_legacy_leakage,
     )
+
+    legacy_files = []
+    if check_legacy_leakage and heldout_path is not None and heldout_path.exists():
+        legacy_files = [
+            heldout_path / name
+            for name in ("validation.jsonl", "test.jsonl", "benchmark_eval.jsonl")
+            if (heldout_path / name).exists()
+        ]
+    hygiene_gate = DatasetHygieneGate(
+        schema=SCHEMA_STR,
+        legacy_files=legacy_files,
+        enforce_normalized_uniqueness=True,
+        enforce_sql_validation=True,
+        enforce_slot_roundtrip=use_slot_filling,
+    )
+    hygiene_gate.assert_clean(splits)
 
     train_path = out_path / "phase3_train.jsonl"
     val_path = out_path / "phase3_val.jsonl"

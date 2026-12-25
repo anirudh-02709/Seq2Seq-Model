@@ -836,11 +836,11 @@ _POP1_VAL: list[TemplateSpec] = [
     ),
     _s(
         "val", "single_table_filter_projection", "courses",
-        "SELECT course_id, credits FROM courses WHERE course_name = {course_sql}",
+        "SELECT course_id, course_name, credits FROM courses WHERE course_name = {course_sql}",
         [
-            "List course_id and credits for {course_nl}.",
-            "Show the course ID and credit count where course_name = {course_nl}.",
-            "Find course_id and credits matching {course_nl}.",
+            "List course_id, course_name, and credits for {course_nl}.",
+            "Show the course ID, title, and credit count where course_name = {course_nl}.",
+            "Find course_id, course_name, and credits matching {course_nl}.",
         ],
         _COURSES[:3],
     ),
@@ -1384,11 +1384,11 @@ _POP2_VAL: list[TemplateSpec] = [
     ),
     _s(
         "val", "ordering_topk_superlatives", "enrollments",
-        "SELECT student_id, course_id, marks FROM enrollments WHERE semester = {sem_sql} ORDER BY marks DESC LIMIT {k}",
+        "SELECT enrollment_id, student_id, marks FROM enrollments WHERE semester = {sem_sql} ORDER BY marks DESC LIMIT {k}",
         [
-            "Show the top {k} marks in {sem_nl} with student_id, course_id, and marks.",
-            "List the {k} highest scoring enrollments during {sem_nl}.",
-            "Find student ID, course ID, and marks for top {k} performers in {sem_nl}.",
+            "Show the top {k} marks in {sem_nl} with enrollment_id, student_id, and marks.",
+            "List the {k} highest scoring enrollments during {sem_nl} with enrollment ID, student ID, and marks.",
+            "Find enrollment ID, student ID, and marks for top {k} performers in {sem_nl}.",
         ],
         [
             {"sem_sql": "'Semester 5'", "sem_nl": "Semester 5", "k": "3"},
@@ -1398,11 +1398,11 @@ _POP2_VAL: list[TemplateSpec] = [
     ),
     _s(
         "val", "ordering_topk_superlatives", "courses",
-        "SELECT course_id, course_name FROM courses ORDER BY course_name ASC LIMIT {k}",
+        "SELECT course_id, course_name, credits FROM courses ORDER BY course_name ASC LIMIT {k}",
         [
-            "List the first {k} courses alphabetically by course name with their IDs.",
-            "Show course_id and course_name ordered ascending by course_name with limit {k}.",
-            "Find {k} courses sorted A-to-Z by name.",
+            "List the first {k} courses alphabetically by course name with their IDs and credits.",
+            "Show course_id, course_name, and credits ordered ascending by course_name with limit {k}.",
+            "Find {k} courses sorted A-to-Z by name returning ID, title, and credit hours.",
         ],
         [{"k": "3"}, {"k": "4"}, {"k": "5"}],
     ),
@@ -1835,7 +1835,7 @@ _POP3_TRAIN: list[TemplateSpec] = [
         [
             "Show the top {k} departments ranked by highest average CGPA.",
             "List the {k} branches with best mean student GPA.",
-            "Find top {k} departments sorted descending by AVG(cgpa).",
+            "Find top {k} departments sorted descending by average CGPA.",
             "Retrieve {k} departments having the highest average CGPAs.",
         ],
         [{"k": "2"}, {"k": "3"}, {"k": "4"}, {"k": "1"}],
@@ -1913,7 +1913,7 @@ _POP3_VAL: list[TemplateSpec] = [
         [
             "What is the average age per department?",
             "Show each department alongside its mean student age.",
-            "Group students by department and compute AVG(age).",
+            "Group students by department and compute average age.",
         ],
     ),
     _s(
@@ -2010,7 +2010,7 @@ _POP3_TEST: list[TemplateSpec] = [
         [
             "Calculate the sum of CGPAs per department.",
             "Show each department and total combined CGPA.",
-            "Group students by department and compute SUM(cgpa).",
+            "Group students by department and compute total CGPA.",
         ],
     ),
     _s(
@@ -2028,7 +2028,7 @@ _POP3_TEST: list[TemplateSpec] = [
         [
             "What is the top mark achieved in each semester?",
             "Show each semester alongside its highest score.",
-            "Group enrollments by semester and find MAX(marks).",
+            "Group enrollments by semester and find the maximum marks.",
         ],
     ),
     _s(
@@ -2258,7 +2258,7 @@ _POP4_TRAIN: list[TemplateSpec] = [
         [
             "What is the average marks for each course, listing course ID, name, and average?",
             "Calculate mean enrollment marks per course with course_id and course_name.",
-            "Show every course ID, course name, and AVG(marks).",
+            "Show every course ID, course name, and average marks.",
             "Group enrollments with courses by course_id and course_name to compute average marks.",
         ],
     ),
@@ -2267,7 +2267,7 @@ _POP4_TRAIN: list[TemplateSpec] = [
         "SELECT courses.course_id, courses.course_name, AVG(enrollments.marks) FROM enrollments JOIN courses ON enrollments.course_id = courses.course_id GROUP BY courses.course_id, courses.course_name HAVING AVG(enrollments.marks) > {marks}",
         [
             "Which courses have average marks > {marks}, showing course ID, name, and average?",
-            "Find courses whose mean score exceeds {marks}, returning course_id, course_name, AVG(marks).",
+            "Find courses whose mean score exceeds {marks}, returning course_id, course_name, and average marks.",
             "List courses by ID and name having average marks greater than {marks}.",
             "Show course ID, title, and average score where AVG(marks) > {marks}.",
         ],
@@ -2278,7 +2278,7 @@ _POP4_TRAIN: list[TemplateSpec] = [
         "SELECT courses.course_id, courses.course_name, COUNT(*) FROM enrollments JOIN courses ON enrollments.course_id = courses.course_id GROUP BY courses.course_id, courses.course_name HAVING COUNT(*) >= {cnt}",
         [
             "Which courses have at least {cnt} enrollments, showing course ID, name, and count?",
-            "Find courses with enrollment count >= {cnt}, returning course_id, course_name, COUNT(*).",
+            "Find courses with enrollment count >= {cnt}, returning course_id, course_name, and total count.",
             "List courses enrolled by greater than or equal to {cnt} students with ID and name.",
             "Show course IDs, names, and counts having COUNT(*) >= {cnt}.",
         ],
@@ -2291,7 +2291,7 @@ _POP4_TRAIN: list[TemplateSpec] = [
             "Show the top {k} courses by average marks with course ID, name, and average.",
             "List {k} courses having the highest mean enrollment scores.",
             "Find top {k} courses sorted descending by AVG(marks) with ID and name.",
-            "Retrieve the {k} best-scoring courses on average showing course_id, course_name, and AVG(marks).",
+            "Retrieve the {k} best-scoring courses on average showing course_id, course_name, and average marks.",
         ],
         [{"k": "3"}, {"k": "4"}, {"k": "2"}, {"k": "5"}],
     ),
@@ -2363,7 +2363,7 @@ _POP4_TRAIN: list[TemplateSpec] = [
             "Show student name, course names, and marks for {name_sql}.",
             "List all courses taken and scores achieved by {name_sql}.",
             "Find courses.course_name and enrollments.marks for student {name_sql} including student name.",
-            "Retrieve transcript rows (name, course_name, marks) where students.name = {name_sql}.",
+            "Retrieve transcript rows with name, course_name, and marks where students.name = {name_sql}.",
         ],
         [
             {"name_sql": "'Aarav Sharma'"},
@@ -2522,7 +2522,7 @@ _POP4_VAL: list[TemplateSpec] = [
         "SELECT students.student_id, students.name, COUNT(*) FROM students JOIN enrollments ON enrollments.student_id = students.student_id GROUP BY students.student_id, students.name HAVING COUNT(*) > {cnt}",
         [
             "Which students are enrolled in more than {cnt} courses, returning student ID, name, and count?",
-            "Find students with over {cnt} enrollments showing student_id, name, COUNT(*).",
+            "Find students with over {cnt} enrollments showing student_id, name, and enrollment count.",
             "List learners having enrollment count > {cnt}.",
         ],
         [{"cnt": "2"}, {"cnt": "3"}, {"cnt": "1"}],
@@ -2557,7 +2557,7 @@ _POP4_VAL: list[TemplateSpec] = [
         [
             "What is the maximum marks scored in each course, showing course ID, name, and max marks?",
             "Find highest enrollment mark per course with course_id and course_name.",
-            "List every course's ID, title, and MAX(marks).",
+            "List every course's ID, title, and maximum marks.",
         ],
     ),
     _s(
@@ -2638,7 +2638,7 @@ _POP4_TEST: list[TemplateSpec] = [
         [
             "Show the top {k} students by total combined marks with student ID, name, and sum of marks.",
             "List {k} learners having the highest SUM(marks) across enrollments.",
-            "Find top {k} students ranked by total marks descending returning ID, name, SUM(marks).",
+            "Find top {k} students ranked by total marks descending returning ID, name, and sum of marks.",
         ],
         [{"k": "3"}, {"k": "5"}, {"k": "4"}],
     ),
@@ -2844,11 +2844,12 @@ def build_phase3_records(
 
     if check_legacy_leakage and legacy_heldout_dir is not None and legacy_heldout_dir.exists():
         legacy_tmpls, legacy_qs = _load_legacy_heldout_signatures(legacy_heldout_dir)
-        train_overlap = split_templates["train"] & legacy_tmpls
-        if train_overlap:
-            raise AssertionError(
-                f"Template leakage detected between phase3_train and legacy held-out files: {sorted(train_overlap)[:5]}"
-            )
+        for sp_name in ("train", "val", "test"):
+            sp_overlap = split_templates[sp_name] & legacy_tmpls
+            if sp_overlap:
+                raise AssertionError(
+                    f"Template leakage detected between phase3_{sp_name} and legacy held-out files: {sorted(sp_overlap)[:5]}"
+                )
         q_overlap = split_questions["train"] & legacy_qs
         if q_overlap:
             raise AssertionError(

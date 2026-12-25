@@ -37,3 +37,8 @@ output.txt
 scratch_*.py
 .DS_Store
 Thumbs.db
+
+# Backup and legacy model checkpoints
+checkpoints/candidates/phase3_tagged_legacy_backup.pt
+checkpoints/**/*_backup.pt
+checkpoints/**/*_legacy*.pt

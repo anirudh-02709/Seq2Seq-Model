@@ -848,5 +848,118 @@ class TestStep1OperatorNormalizationAndSlotFilling(unittest.TestCase):
             self.assertEqual(len(ds_te), 300)
 
 
+class TestDatasetHygieneGate(unittest.TestCase):
+    """Locks strict natural-language hygiene checks into unit tests."""
+
+    def test_rejects_artificial_identifiers_and_template_artifacts(self) -> None:
+        from src.data.hygiene import DatasetHygieneGate
+
+        gate = DatasetHygieneGate(
+            enforce_sql_validation=False,
+            enforce_slot_roundtrip=False,
+        )
+        negative_cases = [
+            "Show all students in CSE (T4500).",
+            "List courses [V2].",
+            "Find GPA > 8 #99.",
+            "Retrieve student names (T698).",
+            "List enrolled learners (var 1).",
+            "Display courses (v2).",
+            "Show student records [12].",
+            "Find students matching ID_12.",
+            "List courses for Q_01.",
+            "Show records for EX12.",
+            "Find students in {dept_nl}.",
+            "Show courses with template_foo.",
+            "List students TODO check.",
+            "Show courses with  double spaces.",
+            "List all students ().",
+            "Show students in <STR_0>.",
+            "Display student records T4500.",
+            "Show all students in CSE (copy).",
+        ]
+        for idx, bad_q in enumerate(negative_cases, start=1):
+            with self.subTest(bad_q=bad_q):
+                rep = gate.validate_splits({
+                    "train": [
+                        {
+                            "id": idx,
+                            "raw_question": bad_q,
+                            "question": bad_q,
+                            "raw_sql": "SELECT * FROM students",
+                            "sql": "SELECT * FROM students",
+                        }
+                    ]
+                })
+                self.assertFalse(rep.passed, f"HygieneGate failed to reject: {bad_q!r}")
+                self.assertGreater(rep.hygiene_violation_count, 0, f"Expected hygiene violation for: {bad_q!r}")
+
+    def test_rejects_duplicate_raw_and_masked_questions(self) -> None:
+        from src.data.hygiene import DatasetHygieneGate
+
+        gate = DatasetHygieneGate(
+            enforce_sql_validation=False,
+            enforce_slot_roundtrip=False,
+        )
+        rep = gate.validate_splits({
+            "train": [
+                {
+                    "id": 1,
+                    "raw_question": "List students with GPA above 8.0.",
+                    "question": "List students with GPA above <NUM_0>.",
+                    "raw_sql": "SELECT * FROM students WHERE cgpa > 8.0",
+                    "sql": "SELECT * FROM students WHERE cgpa > <NUM_0>",
+                },
+            ],
+            "val": [
+                {
+                    "id": 2,
+                    "raw_question": "List students with GPA above 8.5.",
+                    "question": "List students with GPA above <NUM_0>.",
+                    "raw_sql": "SELECT name FROM students WHERE cgpa > 8.5",
+                    "sql": "SELECT name FROM students WHERE cgpa > <NUM_0>",
+                },
+            ],
+        })
+        self.assertFalse(rep.passed)
+        self.assertEqual(rep.masked_duplicate_count, 1)
+
+    def test_generated_phase3_files_pass_hygiene_gate(self) -> None:
+        from src.data.hygiene import DatasetHygieneGate
+
+        cand_dir = PROJECT_ROOT / "data" / "candidates"
+        split_paths = {
+            "train": cand_dir / "phase3_train.jsonl",
+            "val": cand_dir / "phase3_val.jsonl",
+            "test": cand_dir / "phase3_test.jsonl",
+        }
+        for p in split_paths.values():
+            self.assertTrue(p.is_file(), f"Missing generated split file: {p}")
+
+        legacy_files = [
+            PROJECT_ROOT / "data" / name
+            for name in ("validation.jsonl", "test.jsonl", "benchmark_eval.jsonl")
+            if (PROJECT_ROOT / "data" / name).is_file()
+        ]
+        gate = DatasetHygieneGate(
+            schema=DEFAULT_STUDENT_SCHEMA,
+            legacy_files=legacy_files,
+            enforce_normalized_uniqueness=True,
+            enforce_sql_validation=True,
+            enforce_slot_roundtrip=True,
+        )
+        rep = gate.validate_files(split_paths)
+        self.assertTrue(rep.passed, msg=f"Generated Phase 3 files failed hygiene gate: {rep.violations[:10]}")
+        self.assertEqual(rep.hygiene_violation_count, 0)
+        self.assertEqual(rep.raw_duplicate_count, 0)
+        self.assertEqual(rep.masked_duplicate_count, 0)
+        self.assertEqual(rep.raw_normalized_duplicate_count, 0)
+        self.assertEqual(rep.masked_normalized_duplicate_count, 0)
+        self.assertEqual(rep.cross_split_ast_overlap_count, 0)
+        self.assertEqual(rep.legacy_ast_overlap_count, 0)
+        self.assertEqual(rep.validator_failure_count, 0)
+        self.assertEqual(rep.slot_roundtrip_failure_count, 0)
+
+
 if __name__ == "__main__":
     unittest.main()
