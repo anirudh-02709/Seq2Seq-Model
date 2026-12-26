@@ -10,6 +10,7 @@ interface QueryInputProps {
   onGenerate?: (question: string) => void;
   isLoading: boolean;
   disabled?: boolean;
+  inputRef?: React.RefObject<HTMLTextAreaElement>;
 }
 
 const SAMPLE_QUESTIONS = [
@@ -24,10 +25,12 @@ export const QueryInput: React.FC<QueryInputProps> = ({
   onGenerate,
   isLoading,
   disabled = false,
+  inputRef,
 }) => {
   const [question, setQuestion] = useState('');
   const [validationError, setValidationError] = useState<string | null>(null);
-  const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const internalRef = useRef<HTMLTextAreaElement>(null);
+  const textareaRef = inputRef || internalRef;
 
   const handleExecute = (rawText: string) => {
     const trimmed = rawText.trim();

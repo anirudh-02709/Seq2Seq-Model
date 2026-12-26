@@ -645,6 +645,253 @@
   font-size: 0.85rem;
 }
 
+/* 4.5 Needs Clarification State (Calm amber prompt, not an error/rejection) */
+.clarification-card {
+  background: var(--color-warning-subtle);
+  border: 1px solid var(--color-warning-border);
+  padding: 24px;
+  align-items: stretch;
+  text-align: left;
+  gap: 18px;
+}
+
+.clarification-header {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.clarification-status-badge {
+  align-self: flex-start;
+  font-size: 0.72rem;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  color: #fbbf24;
+  background: rgba(245, 158, 11, 0.14);
+  border: 1px solid rgba(245, 158, 11, 0.3);
+  border-radius: var(--radius-full);
+  padding: 3px 10px;
+}
+
+.clarification-heading {
+  font-size: 1.05rem;
+  font-weight: 700;
+  color: var(--text-primary);
+  margin: 0;
+  line-height: 1.4;
+}
+
+.clarification-subtext {
+  font-size: 0.86rem;
+  color: var(--text-secondary);
+  margin: 0;
+}
+
+.clarification-repeat-hint {
+  font-size: 0.83rem;
+  color: #fcd34d;
+  background: rgba(245, 158, 11, 0.1);
+  border: 1px solid rgba(245, 158, 11, 0.24);
+  border-radius: var(--radius-sm);
+  padding: 8px 12px;
+  margin: 2px 0 0;
+}
+
+.clarification-candidates-list {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.clarification-candidate-block {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.clarification-candidate-block + .clarification-candidate-block {
+  padding-top: 16px;
+  border-top: 1px solid rgba(245, 158, 11, 0.18);
+}
+
+.clarification-candidate-label {
+  font-size: 0.9rem;
+  color: var(--text-secondary);
+}
+
+.clarification-phrase-chip {
+  color: #fde68a;
+  font-family: var(--font-mono);
+  font-size: 0.86rem;
+}
+
+.clarification-options-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+@media (max-width: 560px) {
+  .clarification-options-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.clarification-option-btn {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-card-hover);
+  border-radius: var(--radius-md);
+  color: var(--text-primary);
+  padding: 11px 14px;
+  font-size: 0.88rem;
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+  transition:
+    background-color var(--transition-fast),
+    border-color var(--transition-fast),
+    box-shadow var(--transition-fast);
+}
+
+.clarification-option-btn:hover:not(:disabled) {
+  background: var(--bg-surface-hover);
+  border-color: rgba(245, 158, 11, 0.55);
+}
+
+.clarification-option-btn.selected {
+  background: rgba(245, 158, 11, 0.2);
+  border-color: #f59e0b;
+  color: #fef3c7;
+  box-shadow: 0 0 0 1px rgba(245, 158, 11, 0.35);
+}
+
+.clarification-option-btn:focus-visible,
+.clarification-skip-btn:focus-visible,
+.clarification-cancel-btn:focus-visible {
+  outline: 2px solid var(--border-focus);
+  outline-offset: 2px;
+}
+
+.clarification-option-btn:disabled,
+.clarification-skip-btn:disabled,
+.clarification-cancel-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.clarification-escape-row {
+  display: flex;
+  align-items: center;
+}
+
+.clarification-skip-btn {
+  background: transparent;
+  border: 1px dashed rgba(148, 163, 184, 0.35);
+  border-radius: var(--radius-md);
+  color: var(--text-secondary);
+  padding: 7px 12px;
+  font-size: 0.82rem;
+  cursor: pointer;
+  transition:
+    background-color var(--transition-fast),
+    border-color var(--transition-fast),
+    color var(--transition-fast);
+}
+
+.clarification-skip-btn:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.04);
+  border-color: rgba(245, 158, 11, 0.45);
+  color: var(--text-primary);
+}
+
+.clarification-skip-btn.selected {
+  background: rgba(148, 163, 184, 0.16);
+  border-style: solid;
+  border-color: var(--text-secondary);
+  color: var(--text-primary);
+}
+
+.clarification-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+  padding-top: 4px;
+}
+
+.clarification-footer-right {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.clarification-loading-note {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.82rem;
+  color: var(--text-secondary);
+}
+
+.clarification-cancel-btn {
+  background: transparent;
+  border: none;
+  color: var(--text-muted);
+  font-size: 0.82rem;
+  padding: 7px 10px;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  transition: color var(--transition-fast), background-color var(--transition-fast);
+}
+
+.clarification-cancel-btn:hover:not(:disabled) {
+  color: var(--text-primary);
+  background: rgba(255, 255, 255, 0.05);
+}
+
+.clarification-apply-btn {
+  padding: 8px 18px;
+  font-size: 0.84rem;
+}
+
+/* 4.6 Applied Phrase Mapping Strip */
+.applied-rewrites-strip {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  width: 100%;
+  padding: 10px 14px;
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  font-size: 0.8rem;
+  color: var(--text-secondary);
+}
+
+.applied-rewrite-item {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.applied-rewrite-item strong {
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.applied-rewrite-item.user-clarification strong {
+  color: #fde68a;
+}
+
+.applied-rewrite-note {
+  font-size: 0.75rem;
+  color: var(--text-muted);
+}
+
 /* ==============================================================================
    5. Results Table Component
    ============================================================================== */

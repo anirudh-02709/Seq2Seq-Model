@@ -103,10 +103,56 @@ export interface InferenceDiagnostics {
   target_unk_count: number;
 }
 
+export type PipelineStage =
+  | 'execution_pending'
+  | 'validation'
+  | 'rejected'
+  | 'needs_clarification'
+  | 'error';
+
+export interface ClarificationOption {
+  operator: string;
+  canonical: string;
+  label: string;
+}
+
+export interface ClarificationCandidate {
+  phrase: string;
+  slot_token: string;
+  display_value: string;
+  token_positions?: number[];
+  options: ClarificationOption[];
+}
+
+export interface ClarificationPayload {
+  message: string;
+  candidates: ClarificationCandidate[];
+}
+
+export interface ClarificationResolutionInput {
+  phrase: string;
+  operator?: string | null;
+  skip?: boolean;
+}
+
+export interface AppliedRewrite {
+  phrase: string;
+  matched_text: string;
+  canonical: string;
+  operator: string;
+  start: number;
+  end: number;
+  source: 'phrasebook' | 'user_clarification' | string;
+}
+
 export interface GenerateRequest {
   question: string;
   schema?: string | null;
   max_length?: number;
+  enable_scope_gate?: boolean;
+  allow_joins_and_aggregations?: boolean | null;
+  enable_clarification?: boolean;
+  clarification_resolutions?: ClarificationResolutionInput[];
 }
 
 export interface GenerateResponse {
@@ -115,10 +161,13 @@ export interface GenerateResponse {
   generated_sql: string | null;
   validation: ValidationSummary;
   inference_diagnostics?: InferenceDiagnostics | null;
-  stage_reached: string;
+  /** Pipeline stage ('execution_pending', 'validation', 'rejected', 'needs_clarification', 'error'). */
+  stage_reached: PipelineStage | string;
   can_execute: boolean;
   rejection_code?: string | null;
   rejection_reason?: string | null;
+  clarification?: ClarificationPayload | null;
+  applied_rewrites?: AppliedRewrite[];
   slot_map?: Record<string, string> | null;
   masked_question?: string | null;
   error: string | null;

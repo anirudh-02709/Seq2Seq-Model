@@ -10,7 +10,10 @@ Provides tokenization for:
 from __future__ import annotations
 
 import re
-from typing import Iterable, List, Mapping, Optional
+from typing import TYPE_CHECKING, Iterable, List, Mapping, Optional
+
+if TYPE_CHECKING:
+    from src.data.phrasebook import AppliedRewrite, ComparisonPhrasebook
 
 # Special Token Constants
 PAD_TOKEN: str = "<PAD>"
@@ -240,16 +243,45 @@ class NL2SQLTokenizer:
         lowercase_encoder: bool = True,
         sep_token: str = SEP_TOKEN,
         normalize_operators: bool = True,
+        use_phrasebook: bool = True,
+        phrasebook: Optional[ComparisonPhrasebook] = None,
     ) -> None:
         self.lowercase_encoder = lowercase_encoder
         self.sep_token = sep_token
         self.normalize_operators = normalize_operators
+        self.use_phrasebook = bool(use_phrasebook)
+        self._phrasebook: Optional[ComparisonPhrasebook] = phrasebook
+        if self.use_phrasebook and self._phrasebook is None:
+            from src.data.phrasebook import ComparisonPhrasebook, DEFAULT_PHRASEBOOK_PATH
+
+            self._phrasebook = ComparisonPhrasebook.load(DEFAULT_PHRASEBOOK_PATH)
+
+    @property
+    def phrasebook(self) -> Optional[ComparisonPhrasebook]:
+        return self._phrasebook
+
+    def normalize_question_with_trace(
+        self, question: str
+    ) -> tuple[str, list[AppliedRewrite]]:
+        """Normalize symbolic operators and phrasebook synonyms on question text only.
+
+        Runs ``normalize_comparison_operators()`` first, then applies the active
+        phrasebook when ``use_phrasebook=True``. Never runs on schema prefixes
+        or target SQL.
+        """
+        text = (
+            normalize_comparison_operators(question)
+            if self.normalize_operators
+            else question
+        )
+        if not self.use_phrasebook or self._phrasebook is None:
+            return text, []
+        return self._phrasebook.apply(text)
 
     def normalize_question_operators(self, question: str) -> str:
-        """Normalize symbolic comparison operators in a natural-language question."""
-        if not self.normalize_operators:
-            return question
-        return normalize_comparison_operators(question)
+        """Normalize symbolic comparison operators and phrasebook phrases in a question."""
+        normalized, _ = self.normalize_question_with_trace(question)
+        return normalized
 
     def combine(self, schema: str, question: str) -> str:
         """Combine schema and question using the configured separator."""

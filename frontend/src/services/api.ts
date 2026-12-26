@@ -68,17 +68,31 @@ export async function getSchema(): Promise<SchemaResponse> {
  * Does NOT execute against MySQL.
  */
 export async function generateSQL(req: GenerateRequest): Promise<GenerateResponse> {
+  const payload: Record<string, unknown> = {
+    question: req.question,
+    schema: req.schema || null,
+    max_length: req.max_length || 60,
+  };
+  if (req.enable_scope_gate !== undefined) {
+    payload.enable_scope_gate = req.enable_scope_gate;
+  }
+  if (req.allow_joins_and_aggregations !== undefined) {
+    payload.allow_joins_and_aggregations = req.allow_joins_and_aggregations;
+  }
+  if (req.enable_clarification !== undefined) {
+    payload.enable_clarification = req.enable_clarification;
+  }
+  if (req.clarification_resolutions !== undefined) {
+    payload.clarification_resolutions = req.clarification_resolutions;
+  }
+
   const response = await fetch(`${API_BASE_URL}/api/generate`, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
       Accept: 'application/json',
     },
-    body: JSON.stringify({
-      question: req.question,
-      schema: req.schema || null,
-      max_length: req.max_length || 60,
-    }),
+    body: JSON.stringify(payload),
   });
   return handleResponse<GenerateResponse>(response);
 }

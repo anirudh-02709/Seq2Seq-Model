@@ -32,6 +32,10 @@ from src.data.tokenizer import (
     tokenize_encoder,
     tokenize_sql,
 )
+from src.data.phrasebook import (
+    DEFAULT_PHRASEBOOK_PATH,
+    ComparisonPhrasebook,
+)
 from src.data.vocabulary import (
     Vocabulary,
     build_vocabularies,
@@ -76,6 +80,8 @@ __all__ = [
     "tokenize_sql",
     "detokenize_sql",
     "NL2SQLTokenizer",
+    "DEFAULT_PHRASEBOOK_PATH",
+    "ComparisonPhrasebook",
     "Vocabulary",
     "build_vocabularies",
     "EXPECTED_SPLIT_COUNTS",

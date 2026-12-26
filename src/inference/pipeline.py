@@ -12,7 +12,7 @@ from __future__ import annotations
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, List, Optional, Tuple, Union
+from typing import Any, List, Optional, Sequence, Tuple, Union
 
 import torch
 
@@ -23,10 +23,18 @@ try:
 except ImportError:  # pragma: no cover
     HAS_SQLGLOT = False
 
+from src.data.clarification import (
+    ClarificationRequest,
+    ClarificationResolution,
+    apply_ad_hoc_resolutions,
+    detect_unk_comparison_candidates,
+)
+from src.data.phrasebook import AppliedRewrite
 from src.data.tokenizer import (
     DEFAULT_STUDENT_SCHEMA,
     EOS_IDX,
     PAD_IDX,
+    SEP_TOKEN,
     UNK_IDX,
     LiteralSlotExtractor,
     NL2SQLTokenizer,
@@ -73,6 +81,9 @@ class InferenceResult:
     masked_question: Optional[str] = None
     rejection_reason: Optional[str] = None
     rejection_code: Optional[str] = None
+    clarification_request: Optional[ClarificationRequest] = None
+    applied_rewrites: list[AppliedRewrite] = field(default_factory=list)
+    unk_tokens: list[str] = field(default_factory=list)
 
     @property
     def predicted_sql(self) -> str:
@@ -83,6 +94,13 @@ class InferenceResult:
     def is_rejected(self) -> bool:
         """True if the query was rejected prior to execution by QueryScopeGate."""
         return self.rejection_code is not None or bool(self.rejection_reason)
+
+    @property
+    def needs_clarification(self) -> bool:
+        """True if inference paused pending user clarification of <UNK> phrases."""
+        return self.clarification_request is not None and bool(
+            self.clarification_request.candidates
+        )
 
 
 class NL2SQLInferencePipeline:
@@ -121,6 +139,7 @@ class NL2SQLInferencePipeline:
         enable_scope_gate: bool = True,
         allow_joins_and_aggregations: bool = True,
         scope_gate: Optional[QueryScopeGate] = None,
+        enable_clarification: bool = True,
     ) -> None:
         """
         Initializes the inference pipeline with restored components.
@@ -216,6 +235,7 @@ class NL2SQLInferencePipeline:
         )
         self.enable_scope_gate: bool = bool(enable_scope_gate)
         self.allow_joins_and_aggregations: bool = bool(allow_joins_and_aggregations)
+        self.enable_clarification: bool = bool(enable_clarification)
         self.scope_gate: QueryScopeGate = (
             scope_gate
             if scope_gate is not None
@@ -253,6 +273,7 @@ class NL2SQLInferencePipeline:
         length_penalty_alpha: float = 0.6,
         enable_scope_gate: bool = True,
         allow_joins_and_aggregations: bool = True,
+        enable_clarification: bool = True,
     ) -> NL2SQLInferencePipeline:
         """
         Loads the trained model and all required artifacts from a checkpoint file.
@@ -312,6 +333,7 @@ class NL2SQLInferencePipeline:
             length_penalty_alpha=length_penalty_alpha,
             enable_scope_gate=enable_scope_gate,
             allow_joins_and_aggregations=allow_joins_and_aggregations,
+            enable_clarification=enable_clarification,
         )
 
     def _prepare_inputs(
@@ -406,6 +428,8 @@ class NL2SQLInferencePipeline:
         length_penalty_alpha: Optional[float] = None,
         enable_scope_gate: Optional[bool] = None,
         allow_joins_and_aggregations: Optional[bool] = None,
+        enable_clarification: Optional[bool] = None,
+        clarification_resolutions: Optional[Sequence[ClarificationResolution]] = None,
     ) -> str:
         """
         Generates an SQL query string from a natural language question and database schema.
@@ -432,6 +456,8 @@ class NL2SQLInferencePipeline:
             length_penalty_alpha=length_penalty_alpha,
             enable_scope_gate=enable_scope_gate,
             allow_joins_and_aggregations=allow_joins_and_aggregations,
+            enable_clarification=enable_clarification,
+            clarification_resolutions=clarification_resolutions,
         ).sql
 
     def generate_greedy(
@@ -458,6 +484,8 @@ class NL2SQLInferencePipeline:
         length_penalty_alpha: Optional[float] = None,
         enable_scope_gate: Optional[bool] = None,
         allow_joins_and_aggregations: Optional[bool] = None,
+        enable_clarification: Optional[bool] = None,
+        clarification_resolutions: Optional[Sequence[ClarificationResolution]] = None,
     ) -> InferenceResult:
         """
         Generates SQL and returns detailed diagnostic and schema-validation metadata.
@@ -541,14 +569,81 @@ class NL2SQLInferencePipeline:
         if self._supports_slot_filling():
             masked_question, slot_map = self.slot_extractor.extract_slots(raw_cleaned_question)
 
+        question_for_norm = masked_question if masked_question is not None else raw_cleaned_question
+        normalized_q, pb_rewrites = self.tokenizer.normalize_question_with_trace(question_for_norm)
+        applied_rewrites: list[AppliedRewrite] = list(pb_rewrites)
+
+        skipped_phrases: list[str] = []
+        if clarification_resolutions:
+            skipped_phrases = [r.phrase for r in clarification_resolutions if r.skip]
+            resolved_q, ad_hoc_rewrites = apply_ad_hoc_resolutions(
+                normalized_q, clarification_resolutions
+            )
+            applied_rewrites.extend(ad_hoc_rewrites)
+        else:
+            resolved_q = normalized_q
+
         src_tensor, src_lengths, src_tokens, resolved_schema, cleaned_question = (
             self._prepare_inputs(
                 raw_cleaned_question,
                 resolved_schema,
-                encoded_question=masked_question,
+                encoded_question=resolved_q,
             )
         )
-        src_unk_count = sum(1 for tid in src_tensor[0].tolist() if tid == UNK_IDX)
+        src_ids_list = src_tensor[0].tolist()
+        src_unk_count = sum(1 for tid in src_ids_list if tid == UNK_IDX)
+        if SEP_TOKEN in src_tokens:
+            sep_pos = src_tokens.index(SEP_TOKEN)
+            unk_tokens = [
+                tok
+                for tok, tid in zip(src_tokens[sep_pos + 1 :], src_ids_list[sep_pos + 1 :])
+                if tid == UNK_IDX
+            ]
+        else:
+            unk_tokens = [tok for tok, tid in zip(src_tokens, src_ids_list) if tid == UNK_IDX]
+
+        effective_enable_clarification = (
+            self.enable_clarification
+            if enable_clarification is None
+            else bool(enable_clarification)
+        )
+        if effective_enable_clarification:
+            candidates = detect_unk_comparison_candidates(
+                source_tokens=src_tokens,
+                source_token_ids=src_ids_list,
+                unk_idx=UNK_IDX,
+                slot_map=slot_map,
+                skipped_phrases=skipped_phrases,
+                sep_token=SEP_TOKEN,
+            )
+            if candidates:
+                self.last_decoding_result = None
+                return InferenceResult(
+                    sql="",
+                    tokens=[],
+                    source_tokens=src_tokens,
+                    source_unk_count=src_unk_count,
+                    target_unk_count=0,
+                    is_valid_sql=False,
+                    syntax_error=None,
+                    generated_token_ids=[],
+                    question=cleaned_question,
+                    schema=resolved_schema,
+                    decoding_mode=active_mode,
+                    beam_width=active_beam if active_mode == "schema_aware" else 1,
+                    is_schema_valid=False,
+                    no_valid_candidate=False,
+                    fallback_used=False,
+                    validation_error=None,
+                    candidates_examined=0,
+                    candidates_rejected=0,
+                    decoding_latency_ms=0.0,
+                    slot_map=slot_map,
+                    masked_question=masked_question,
+                    clarification_request=ClarificationRequest(candidates=candidates),
+                    applied_rewrites=applied_rewrites,
+                    unk_tokens=unk_tokens,
+                )
 
         if active_mode == "schema_aware":
             dec_res = self.constrained_decoder.decode(
@@ -588,6 +683,8 @@ class NL2SQLInferencePipeline:
                 decoding_latency_ms=dec_res.latency_ms,
                 slot_map=slot_map,
                 masked_question=masked_question,
+                applied_rewrites=applied_rewrites,
+                unk_tokens=unk_tokens,
             )
 
         # Original greedy autoregressive baseline path
@@ -643,6 +740,8 @@ class NL2SQLInferencePipeline:
             decoding_latency_ms=latency_ms,
             slot_map=slot_map,
             masked_question=masked_question,
+            applied_rewrites=applied_rewrites,
+            unk_tokens=unk_tokens,
         )
 
     def batch_generate_sql(

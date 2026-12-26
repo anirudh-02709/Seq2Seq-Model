@@ -12,10 +12,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Optional, Union
+from typing import Any, Optional, Sequence, Union
 
 import torch
 
+from src.data.clarification import ClarificationResolution
 from src.database.config import DatabaseConfig, DatabaseConfigurationError
 from src.database.executor import ExecutionResult, SQLExecutor
 from src.inference.pipeline import InferenceResult, NL2SQLInferencePipeline
@@ -42,6 +43,15 @@ def _inference_result_to_dict(res: Optional[InferenceResult]) -> Optional[dict[s
         "schema": res.schema,
         "rejection_code": rejection_code if isinstance(rejection_code, str) else None,
         "rejection_reason": rejection_reason if isinstance(rejection_reason, str) else None,
+        "unk_tokens": list(getattr(res, "unk_tokens", []) or []),
+        "applied_rewrites": [
+            r.to_dict() for r in (getattr(res, "applied_rewrites", []) or [])
+        ],
+        "clarification_request": (
+            res.clarification_request.to_dict()
+            if getattr(res, "clarification_request", None) is not None
+            else None
+        ),
     }
 
 
@@ -176,6 +186,8 @@ class NL2SQLPipeline:
         max_length: int = 60,
         enable_scope_gate: Optional[bool] = None,
         allow_joins_and_aggregations: Optional[bool] = None,
+        enable_clarification: Optional[bool] = None,
+        clarification_resolutions: Optional[Sequence[ClarificationResolution]] = None,
     ) -> InferenceResult:
         """
         Runs model inference to generate an SQL query from a question.
@@ -197,6 +209,10 @@ class NL2SQLPipeline:
             extra_kwargs["enable_scope_gate"] = enable_scope_gate
         if allow_joins_and_aggregations is not None:
             extra_kwargs["allow_joins_and_aggregations"] = allow_joins_and_aggregations
+        if enable_clarification is not None:
+            extra_kwargs["enable_clarification"] = enable_clarification
+        if clarification_resolutions is not None:
+            extra_kwargs["clarification_resolutions"] = clarification_resolutions
         return self.inference_pipeline.predict(
             question=question,
             schema=target_schema,
@@ -272,6 +288,8 @@ class NL2SQLPipeline:
         max_length: int = 60,
         enable_scope_gate: Optional[bool] = None,
         allow_joins_and_aggregations: Optional[bool] = None,
+        enable_clarification: Optional[bool] = None,
+        clarification_resolutions: Optional[Sequence[ClarificationResolution]] = None,
     ) -> PipelineResult:
         """
         Executes the full NL2SQL pipeline from natural language to retrieved records.
@@ -305,6 +323,10 @@ class NL2SQLPipeline:
                 extra_kwargs["enable_scope_gate"] = enable_scope_gate
             if allow_joins_and_aggregations is not None:
                 extra_kwargs["allow_joins_and_aggregations"] = allow_joins_and_aggregations
+            if enable_clarification is not None:
+                extra_kwargs["enable_clarification"] = enable_clarification
+            if clarification_resolutions is not None:
+                extra_kwargs["clarification_resolutions"] = clarification_resolutions
             inf_res = self.generate_sql(
                 question=question,
                 schema=target_schema,
@@ -348,6 +370,31 @@ class NL2SQLPipeline:
                 approved=approved,
                 stage_reached="rejected",
                 error=reason_msg,
+            )
+
+        if getattr(inf_res, "needs_clarification", False):
+            clar_val = ValidationResult(
+                is_valid=False,
+                is_syntax_valid=False,
+                is_permitted_read_only=False,
+                is_schema_compatible=True,
+                is_in_supported_scope=True,
+                is_in_model_scope=True,
+                normalized_sql=None,
+                raw_sql="",
+                errors=[],
+                ast_details={"clarification_required": True},
+            )
+            return PipelineResult(
+                question=question,
+                schema=target_schema,
+                generated_sql="",
+                inference_result=inf_res,
+                validation_result=clar_val,
+                execution_result=None,
+                approved=False,
+                stage_reached="needs_clarification",
+                error=None,
             )
 
         gen_sql = inf_res.sql

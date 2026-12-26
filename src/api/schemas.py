@@ -97,6 +97,46 @@ class SchemaResponse(BaseModel):
 # SQL Generation Models
 # ==============================================================================
 
+class ClarificationOptionSchema(BaseModel):
+    """One clickable operator choice for an unknown comparison phrase."""
+    operator: str = Field(..., description="SQL comparison operator (>=, >, <=, <, =, !=).")
+    canonical: str = Field(..., description="Canonical phrase from OPERATOR_TEXT_MAP.")
+    label: str = Field(..., description="Human-friendly option label.")
+
+
+class ClarificationCandidateSchema(BaseModel):
+    """Detected unknown comparison phrase preceding a numeric literal slot."""
+    phrase: str = Field(..., description="Normalized unknown phrase.")
+    slot_token: str = Field(..., description="Adjacent numeric slot token (e.g. '<NUM_0>').")
+    display_value: str = Field(..., description="Resolved display value for the numeric slot.")
+    token_positions: list[int] = Field(default_factory=list, description="Encoder token positions.")
+    options: list[ClarificationOptionSchema] = Field(default_factory=list, description="Canonical operator options.")
+
+
+class ClarificationPayload(BaseModel):
+    """Payload describing required user clarification before SQL generation."""
+    message: str = Field(..., description="Prompt message explaining what needs clarification.")
+    candidates: list[ClarificationCandidateSchema] = Field(default_factory=list, description="Unknown phrases requiring input.")
+
+
+class ClarificationResolutionInput(BaseModel):
+    """User-supplied resolution (or skip instruction) for a clarification candidate."""
+    phrase: str = Field(..., min_length=1, max_length=100, description="Unknown phrase to resolve or skip.")
+    operator: Optional[str] = Field(None, description="Selected SQL operator (>=, >, <=, <, =, !=).")
+    skip: bool = Field(False, description="When True, skip clarification for this phrase and run model directly.")
+
+
+class AppliedRewriteSchema(BaseModel):
+    """Trace entry describing a deterministic phrasebook or user-clarification rewrite."""
+    phrase: str
+    matched_text: str
+    canonical: str
+    operator: str
+    start: int
+    end: int
+    source: str = "phrasebook"
+
+
 class GenerateRequest(BaseModel):
     """Request payload for POST /api/generate."""
     question: str = Field(
@@ -124,6 +164,14 @@ class GenerateRequest(BaseModel):
     allow_joins_and_aggregations: Optional[bool] = Field(
         True,
         description="Whether to permit queries requiring JOINs or aggregations/GROUP BY.",
+    )
+    enable_clarification: bool = Field(
+        True,
+        description="Whether to pause and return needs_clarification for unknown comparison phrases.",
+    )
+    clarification_resolutions: Optional[list[ClarificationResolutionInput]] = Field(
+        None,
+        description="Optional confirmed operator resolutions or skip instructions for unknown phrases.",
     )
 
     @field_validator("question")
@@ -169,7 +217,7 @@ class GenerateResponse(BaseModel):
     inference_diagnostics: Optional[InferenceDiagnostics] = Field(None, description="Token-level model diagnostics.")
     stage_reached: str = Field(
         "execution_pending",
-        description="Current pipeline stage ('execution_pending', 'validation', 'error').",
+        description="Current pipeline stage ('execution_pending', 'validation', 'rejected', 'needs_clarification', 'error').",
     )
     can_execute: bool = Field(
         ...,
@@ -182,6 +230,22 @@ class GenerateResponse(BaseModel):
     rejection_reason: Optional[str] = Field(
         None,
         description="Optional human-readable scope-gate rejection explanation.",
+    )
+    clarification: Optional[ClarificationPayload] = Field(
+        None,
+        description="Optional clarification prompt when stage_reached='needs_clarification'.",
+    )
+    applied_rewrites: list[AppliedRewriteSchema] = Field(
+        default_factory=list,
+        description="Applied phrasebook and user clarification rewrites.",
+    )
+    slot_map: Optional[dict[str, str]] = Field(
+        None,
+        description="Extracted literal slot map.",
+    )
+    masked_question: Optional[str] = Field(
+        None,
+        description="Slot-filled question text.",
     )
     error: Optional[str] = Field(None, description="Error message if generation or validation failed.")
 

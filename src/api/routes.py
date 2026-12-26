@@ -16,6 +16,10 @@ from pathlib import Path
 from fastapi import APIRouter, HTTPException, Request, status
 
 from src.api.schemas import (
+    AppliedRewriteSchema,
+    ClarificationCandidateSchema,
+    ClarificationOptionSchema,
+    ClarificationPayload,
     ColumnInfo,
     DatabaseHealthInfo,
     ExecuteRequest,
@@ -30,6 +34,8 @@ from src.api.schemas import (
     TableInfo,
     ValidationSummary,
 )
+from src.data.clarification import ClarificationResolution
+from src.data.pending_review import DEFAULT_PENDING_REVIEW_PATH, PendingReviewQueue
 from src.database.config import DatabaseConfig, DatabaseConfigurationError
 from src.database.connection import DatabaseConnection, sanitize_db_error
 from src.database.schema import DatabaseSchemaInspector
@@ -84,6 +90,57 @@ def _get_pipeline(request: Request) -> NL2SQLPipeline:
             detail="NL2SQL pipeline is not initialized or failed to load on startup.",
         )
     return pipeline
+
+
+def _get_pending_review_queue(request: Request) -> PendingReviewQueue:
+    """Retrieves or lazily initializes the injectable PendingReviewQueue on app.state."""
+    queue = getattr(request.app.state, "pending_review_queue", None)
+    if queue is None:
+        queue = PendingReviewQueue(path=DEFAULT_PENDING_REVIEW_PATH)
+        request.app.state.pending_review_queue = queue
+    return queue
+
+
+def _to_applied_rewrite_schemas(inf_res) -> list[AppliedRewriteSchema]:
+    raw_rewrites = getattr(inf_res, "applied_rewrites", None) or []
+    return [
+        AppliedRewriteSchema(
+            phrase=r.phrase,
+            matched_text=r.matched_text,
+            canonical=r.canonical,
+            operator=r.operator,
+            start=r.start,
+            end=r.end,
+            source=getattr(r, "source", "phrasebook"),
+        )
+        for r in raw_rewrites
+    ]
+
+
+def _to_clarification_payload(inf_res) -> ClarificationPayload | None:
+    clar = getattr(inf_res, "clarification_request", None)
+    if clar is None or not getattr(clar, "candidates", None):
+        return None
+    return ClarificationPayload(
+        message=clar.message,
+        candidates=[
+            ClarificationCandidateSchema(
+                phrase=c.phrase,
+                slot_token=c.slot_token,
+                display_value=c.display_value,
+                token_positions=list(c.token_positions),
+                options=[
+                    ClarificationOptionSchema(
+                        operator=o.operator,
+                        canonical=o.canonical,
+                        label=o.label,
+                    )
+                    for o in c.options
+                ],
+            )
+            for c in clar.candidates
+        ],
+    )
 
 
 # ==============================================================================
@@ -243,6 +300,26 @@ def generate_sql(request: Request, body: GenerateRequest) -> GenerateResponse:
         gen_kwargs["enable_scope_gate"] = body.enable_scope_gate
     if body.allow_joins_and_aggregations is not None:
         gen_kwargs["allow_joins_and_aggregations"] = body.allow_joins_and_aggregations
+    if not body.enable_clarification:
+        gen_kwargs["enable_clarification"] = body.enable_clarification
+
+    parsed_resolutions: list[ClarificationResolution] = []
+    if body.clarification_resolutions:
+        try:
+            for item in body.clarification_resolutions:
+                parsed_resolutions.append(
+                    ClarificationResolution(
+                        phrase=item.phrase,
+                        operator=item.operator,
+                        skip=item.skip,
+                    )
+                )
+        except (ValueError, TypeError) as err:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Invalid clarification resolution: {err}",
+            )
+        gen_kwargs["clarification_resolutions"] = parsed_resolutions
 
     try:
         inf_res = pipeline.generate_sql(
@@ -250,6 +327,11 @@ def generate_sql(request: Request, body: GenerateRequest) -> GenerateResponse:
             schema=target_schema,
             max_length=body.max_length,
             **gen_kwargs,
+        )
+    except ValueError as err:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(err),
         )
     except Exception as err:
         logger.error(f"Inference error for question '{body.question}': {err}")
@@ -269,6 +351,9 @@ def generate_sql(request: Request, body: GenerateRequest) -> GenerateResponse:
         source_unk_count=inf_res.source_unk_count,
         target_unk_count=inf_res.target_unk_count,
     )
+    applied_rewrites = _to_applied_rewrite_schemas(inf_res)
+    slot_map_out = dict(getattr(inf_res, "slot_map", None) or {})
+    masked_q_out = getattr(inf_res, "masked_question", None)
 
     if rejection_code or rejection_reason:
         reason_msg = rejection_reason or f"Query rejected by scope gate ({rejection_code})."
@@ -294,7 +379,39 @@ def generate_sql(request: Request, body: GenerateRequest) -> GenerateResponse:
             can_execute=False,
             rejection_code=rejection_code,
             rejection_reason=reason_msg,
+            applied_rewrites=applied_rewrites,
+            slot_map=slot_map_out,
+            masked_question=masked_q_out,
             error=reason_msg,
+        )
+
+    clar_payload = _to_clarification_payload(inf_res)
+    if getattr(inf_res, "needs_clarification", False) or clar_payload is not None:
+        clar_val = ValidationResult(
+            is_valid=False,
+            is_syntax_valid=False,
+            is_permitted_read_only=False,
+            is_schema_compatible=True,
+            is_in_supported_scope=True,
+            is_in_model_scope=True,
+            normalized_sql=None,
+            raw_sql="",
+            errors=[],
+            ast_details={"clarification_required": True},
+        )
+        return GenerateResponse(
+            question=inf_res.question,
+            schema_signature=inf_res.schema,
+            generated_sql=None,
+            validation=_to_validation_summary(clar_val),
+            inference_diagnostics=inf_diag,
+            stage_reached="needs_clarification",
+            can_execute=False,
+            clarification=clar_payload,
+            applied_rewrites=applied_rewrites,
+            slot_map=slot_map_out,
+            masked_question=masked_q_out,
+            error=None,
         )
 
     val_res = pipeline.validate_sql(
@@ -307,6 +424,31 @@ def generate_sql(request: Request, body: GenerateRequest) -> GenerateResponse:
     stage_reached = "execution_pending" if val_res.is_valid else "validation"
     error_msg = None if val_res.is_valid else val_res.error_message
 
+    # Record ONLY confirmed non-skipped user clarification resolutions that actually applied.
+    if parsed_resolutions and stage_reached in {"execution_pending", "validation"}:
+        applied_user_phrases = {
+            (r.phrase, r.operator)
+            for r in applied_rewrites
+            if r.source == "user_clarification"
+        }
+        if applied_user_phrases:
+            queue = _get_pending_review_queue(request)
+            seen_recorded: set[tuple[str, str]] = set()
+            for res in parsed_resolutions:
+                if res.skip or res.operator is None:
+                    continue
+                pair = (res.phrase, res.operator)
+                if pair in applied_user_phrases and pair not in seen_recorded:
+                    seen_recorded.add(pair)
+                    try:
+                        queue.record(
+                            phrase=res.phrase,
+                            operator=res.operator,
+                            sample_question=body.question,
+                        )
+                    except Exception as exc:
+                        logger.warning(f"Failed to record pending review entry {pair}: {exc}")
+
     return GenerateResponse(
         question=inf_res.question,
         schema_signature=inf_res.schema,
@@ -315,6 +457,9 @@ def generate_sql(request: Request, body: GenerateRequest) -> GenerateResponse:
         inference_diagnostics=inf_diag,
         stage_reached=stage_reached,
         can_execute=val_res.is_valid,
+        applied_rewrites=applied_rewrites,
+        slot_map=slot_map_out,
+        masked_question=masked_q_out,
         error=error_msg,
     )
 

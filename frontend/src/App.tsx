@@ -4,7 +4,11 @@ import { SchemaExplorer } from './components/SchemaExplorer/SchemaExplorer';
 import { QueryInput } from './components/QueryInput/QueryInput';
 import { SQLPreview } from './components/SQLPreview/SQLPreview';
 import { ResultsTable } from './components/ResultsTable/ResultsTable';
+import { ClarificationCard } from './components/ClarificationCard';
 import {
+  AppliedRewrite,
+  ClarificationPayload,
+  ClarificationResolutionInput,
   ExecuteResponse,
   GenerateResponse,
   HealthResponse,
@@ -12,7 +16,13 @@ import {
 } from './types/api';
 import { executeSQL, generateSQL, getHealth, getSchema } from './services/api';
 
-type OutputStatus = 'EMPTY' | 'LOADING' | 'SUCCESS' | 'OUT_OF_SCOPE' | 'ERROR';
+type OutputStatus =
+  | 'EMPTY'
+  | 'LOADING'
+  | 'NEEDS_CLARIFICATION'
+  | 'SUCCESS'
+  | 'OUT_OF_SCOPE'
+  | 'ERROR';
 
 export const App: React.FC = () => {
   // Service health & schema state
@@ -31,10 +41,14 @@ export const App: React.FC = () => {
   const [lastQuestion, setLastQuestion] = useState<string>('');
   const [generation, setGeneration] = useState<GenerateResponse | null>(null);
   const [execution, setExecution] = useState<ExecuteResponse | null>(null);
+  const [clarification, setClarification] = useState<ClarificationPayload | null>(null);
+  const [clarificationHint, setClarificationHint] = useState<string | null>(null);
+  const [isClarificationSubmitting, setIsClarificationSubmitting] = useState<boolean>(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
-  // Ref to prevent double-submits
+  // Ref to prevent double-submits and to refocus input on Cancel / Edit
   const isSubmittingRef = useRef(false);
+  const questionInputRef = useRef<HTMLTextAreaElement>(null);
 
   // Load initial backend health and schema metadata on mount
   const loadInitialData = async () => {
@@ -82,24 +96,65 @@ export const App: React.FC = () => {
     loadInitialData();
   }, []);
 
-  // Single-Step Question Handler: Generates SQL, and if valid & read-only, executes automatically
-  const handleAsk = async (question: string) => {
+  // Single-Step Question Handler: Generates SQL, pauses if clarification is needed,
+  // and if valid & read-only, executes automatically.
+  const runAsk = async (
+    question: string,
+    resolutions?: ClarificationResolutionInput[]
+  ) => {
     if (isSubmittingRef.current) return;
     isSubmittingRef.current = true;
     setIsAsking(true);
-    setLastQuestion(question);
-    setOutputStatus('LOADING');
-    setErrorMessage(null);
-    setGeneration(null);
-    setExecution(null);
+
+    const isResolutionRetry = Boolean(resolutions && resolutions.length > 0);
+    const prevCandidateSig = isResolutionRetry
+      ? (clarification?.candidates || []).map((c) => c.phrase).sort().join('|')
+      : '';
+
+    if (isResolutionRetry) {
+      setIsClarificationSubmitting(true);
+    } else {
+      setLastQuestion(question);
+      setClarification(null);
+      setClarificationHint(null);
+      setOutputStatus('LOADING');
+      setErrorMessage(null);
+      setGeneration(null);
+      setExecution(null);
+    }
 
     try {
       // Step 1: Generate SQL from natural language
       const genResponse = await generateSQL({
         question,
         schema: schema?.canonical_schema || null,
+        ...(isResolutionRetry ? { clarification_resolutions: resolutions } : {}),
       });
       setGeneration(genResponse);
+
+      // Pause cleanly if backend requests clarification on unknown comparison phrase(s)
+      if (
+        genResponse.stage_reached === 'needs_clarification' &&
+        genResponse.clarification?.candidates?.length
+      ) {
+        const nextSig = genResponse.clarification.candidates
+          .map((c) => c.phrase)
+          .sort()
+          .join('|');
+        setClarification(genResponse.clarification);
+        setClarificationHint(
+          isResolutionRetry && nextSig === prevCandidateSig
+            ? "That phrase is still unrecognized. Please pick an option below or choose 'Not a comparison — run anyway'."
+            : null
+        );
+        setErrorMessage(null);
+        setOutputStatus('NEEDS_CLARIFICATION');
+        return;
+      }
+
+      // Clear any active clarification card once generation proceeds past clarification
+      setClarification(null);
+      setClarificationHint(null);
 
       // Check for Out-of-Scope rejection (e.g. instructors, fees, entities not in schema)
       if (
@@ -142,12 +197,30 @@ export const App: React.FC = () => {
         setOutputStatus('ERROR');
       }
     } catch (err: any) {
+      setClarification(null);
+      setClarificationHint(null);
       setErrorMessage(err.message || 'Unable to connect to the analysis engine. Please try again.');
       setOutputStatus('ERROR');
     } finally {
       setIsAsking(false);
+      setIsClarificationSubmitting(false);
       isSubmittingRef.current = false;
     }
+  };
+
+  const handleAsk = (question: string) => runAsk(question);
+
+  const handleClarificationResolve = (resolutions: ClarificationResolutionInput[]) => {
+    if (!lastQuestion) return;
+    runAsk(lastQuestion, resolutions);
+  };
+
+  const handleClarificationCancel = () => {
+    setClarification(null);
+    setClarificationHint(null);
+    setGeneration(null);
+    setOutputStatus('EMPTY');
+    questionInputRef.current?.focus();
   };
 
   // Re-run modified SQL from accordion editor
@@ -219,6 +292,7 @@ export const App: React.FC = () => {
               onSubmit={handleAsk}
               isLoading={isAsking}
               disabled={health?.status === 'unhealthy'}
+              inputRef={questionInputRef}
             />
 
             {/* Exactly One Output State Displayed at a Time */}
@@ -239,6 +313,17 @@ export const App: React.FC = () => {
                   <div className="spinner large-spinner" />
                   <div className="loading-card-text">Finding your answer...</div>
                 </div>
+              )}
+
+              {/* 2.5 NEEDS_CLARIFICATION State (Calm amber prompt, not an error/rejection) */}
+              {outputStatus === 'NEEDS_CLARIFICATION' && clarification && (
+                <ClarificationCard
+                  clarification={clarification}
+                  isSubmitting={isClarificationSubmitting}
+                  repeatHint={clarificationHint}
+                  onResolve={handleClarificationResolve}
+                  onCancel={handleClarificationCancel}
+                />
               )}
 
               {/* 3. SUCCESS State (Results Table) */}
@@ -300,14 +385,52 @@ export const App: React.FC = () => {
                 </div>
               )}
 
+              {/* Applied Phrase Mapping Strip (only shown when rewrites occurred) */}
+              {generation?.applied_rewrites &&
+                generation.applied_rewrites.length > 0 &&
+                outputStatus !== 'LOADING' &&
+                outputStatus !== 'NEEDS_CLARIFICATION' && (
+                  <div
+                    className="applied-rewrites-strip"
+                    data-testid="applied-rewrites-strip"
+                    aria-label="Applied phrase mappings"
+                  >
+                    {generation.applied_rewrites.map((rw: AppliedRewrite, idx: number) => {
+                      const isUserClar = rw.source === 'user_clarification';
+                      return (
+                        <div
+                          key={`${rw.source}-${rw.phrase}-${rw.start}-${idx}`}
+                          className={`applied-rewrite-item ${
+                            isUserClar ? 'user-clarification' : 'phrasebook'
+                          }`}
+                        >
+                          <span className="applied-rewrite-text">
+                            {isUserClar ? 'Your clarification: ' : 'Matched phrase: '}
+                            <strong>&ldquo;{rw.phrase}&rdquo;</strong>
+                            {' \u2192 '}
+                            <strong>&ldquo;{rw.canonical}&rdquo;</strong>
+                          </span>
+                          {isUserClar && (
+                            <span className="applied-rewrite-note">
+                              Applied for this query and queued for review
+                            </span>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+
               {/* Generated SQL Accordion (Collapsed by default, below results) */}
-              {generation?.generated_sql && outputStatus !== 'LOADING' && (
-                <SQLPreview
-                  generation={generation}
-                  onExecute={handleExecuteCustomSQL}
-                  isExecuting={isAsking}
-                />
-              )}
+              {generation?.generated_sql &&
+                outputStatus !== 'LOADING' &&
+                outputStatus !== 'NEEDS_CLARIFICATION' && (
+                  <SQLPreview
+                    generation={generation}
+                    onExecute={handleExecuteCustomSQL}
+                    isExecuting={isAsking}
+                  />
+                )}
             </div>
           </div>
         </main>

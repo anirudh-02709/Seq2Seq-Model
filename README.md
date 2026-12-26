@@ -1,6 +1,6 @@
 # NL2SQL Studio — Schema-Aware Seq2Seq System
 
-An end-to-end Natural Language to SQL (NL2SQL) translation, safety validation, and sandboxed database execution system. It pairs a 2-layer Bidirectional GRU with Bahdanau Attention, symbolic comparison operator normalization, literal slot-filling, deterministic scope gating, schema-constrained beam search decoding, SQLGlot AST safety validation, least-privilege MySQL execution, a FastAPI backend, and an intuitive, modern React web interface.
+An end-to-end Natural Language to SQL (NL2SQL) translation, safety validation, and sandboxed database execution system. It pairs a 2-layer Bidirectional GRU with Bahdanau Attention, symbolic operator normalization, a capped comparison phrasebook with `<UNK>` user clarification, literal slot-filling, deterministic scope gating, schema-constrained beam search decoding, SQLGlot AST safety validation, least-privilege MySQL execution, a FastAPI backend, and a React Studio interface.
 
 ---
 
@@ -9,32 +9,34 @@ An end-to-end Natural Language to SQL (NL2SQL) translation, safety validation, a
 - **2-Layer BiGRU + Bahdanau Attention (`src/models/`):**
   - **Encoder:** 2-layer Bidirectional GRU (`embedding_dim=128`, `hidden_dim=256`, `dropout=0.35`) with dynamic sequence packing (`pack_padded_sequence` / `pad_packed_sequence`).
   - **Attention:** Bahdanau additive attention projecting concatenated bidirectional encoder representations into a context alignment vector.
-  - **Decoder:** 2-layer GRU with attention-context concatenation and linear projection over target vocabulary.
-
-- **Symbolic Comparison Operator Normalization (`src/data/tokenizer.py`):**
-  - Normalizes symbolic comparison operators in user questions (`>=`, `<=`, `!=`, `<>`, `>`, `<`, `==`, `=`) into canonical English phrases (`"greater than or equal to"`, `"less than or equal to"`, `"not equal to"`, `"greater than"`, `"less than"`, `"equal to"`) present in `src_vocab`, while preserving quoted literals and bracketed special/slot tokens (`<SEP>`, `<NUM_0>`, `<STR_0>`) verbatim.
+  - **Decoder:** 2-layer GRU with attention-context concatenation and linear projection over the target vocabulary (`src_vocab=319`, `tgt_vocab=71` in `phase3_best.pt`).
 
 - **Literal Slot-Filling & Re-hydration (`src/data/slot_filling.py`):**
-  - Deterministically extracts numeric and string literals into typed slot tokens (`<NUM_0>`..`<NUM_4>`, `<STR_0>`..`<STR_4>`), abstracting away out-of-vocabulary entities during translation.
-  - Reversibly re-hydrates generated SQL with mapped literals prior to AST validation and database execution.
+  - Extracts numeric and string literals into typed slot tokens (`<NUM_0>`..`<NUM_4>`, `<STR_0>`..`<STR_4>`), keeping entity/semester expressions such as `"Semester 5"` as `<STR_i>` rather than numeric literals.
+  - Reversibly re-hydrates generated SQL with concrete literals prior to AST validation and database execution.
+
+- **Symbolic Operator Normalization & Capped Phrasebook (`src/data/tokenizer.py`, `src/data/phrasebook.py`):**
+  - `normalize_comparison_operators()` maps symbolic operators (`>=`, `<=`, `!=`, `<>`, `>`, `<`, `==`, `=`) to canonical English phrases (`"greater than or equal to"`, `"less than or equal to"`, `"not equal to"`, `"greater than"`, `"less than"`, `"equal to"`) present in `src_vocab`, preserving quoted literals and bracketed tags (`<SEP>`, `<NUM_0>`, `<STR_0>`) verbatim.
+  - `ComparisonPhrasebook` applies curated English comparison synonyms from [`data/phrasebook/active_phrasebook.json`](data/phrasebook/active_phrasebook.json) (capped at `max_entries=200`; currently **45** total entries: **42** enabled, **3** disabled — `"at least"`, `"more than"`, and `"exceeds"` — because they are already well-represented in `phase3_train.jsonl` / `src_vocab` and rewriting them shifted predictions).
+  - Matching runs **strictly on the encoder's slot-filled question text** (never on the schema prefix or target SQL), longest-first, with adjacency constraints (`"num"` for ordering operators, `"num_or_str"` for `=`/`!=`) and a `not_preceded_by` `LIMIT`-verb guard on `"up to"` so top-N phrases like `"Show up to 1 student..."` stay untouched.
+
+- **Two-Tier `<UNK>` Clarification & Governance (`src/data/clarification.py`, `src/data/pending_review.py`):**
+  - Runtime `src_vocab` stays frozen to match `phase3_best.pt` embeddings.
+  - After `<SEP>`, any remaining `<UNK>` token preceding `<NUM_i>` directly or via one connector in `{"of", "than", "to", "from"}` pauses decoding and returns `stage_reached="needs_clarification"` with 6 `OPERATOR_TEXT_MAP`-derived operator choices.
+  - Confirmed, non-skipped user clarifications that actually apply are recorded in an uncapped, conflict-preserving `PendingReviewQueue` (`data/phrasebook/pending_review.json`, gitignored, up to 5 sample questions per `(phrase, operator)` pair). Entries are **never auto-promoted** into `active_phrasebook.json`; operators review and promote via [`scripts/manage_phrasebook.py`](scripts/manage_phrasebook.py).
 
 - **Deterministic Query Scope Gate (`src/validation/scope_gate.py`):**
-  - Fails fast on out-of-domain questions before neural decoding begins.
-  - Returns `OUT_OF_SCHEMA` for queries referencing unmodeled entities (e.g., instructors, salaries, attendance, fees, hostels) and `UNSUPPORTED_CONSTRUCT` for unsupported structures, providing clear user guidance.
+  - Runs **before** slot-filling and clarification. Fails fast with `OUT_OF_SCHEMA` for unmodeled entities (e.g., instructors, salaries, attendance, fees, hostels) and `UNSUPPORTED_CONSTRUCT` for unsupported structures.
 
 - **Schema-Aware Constrained Decoding (`src/inference/constrained_decoder.py`):**
   - Beam search decoding (`beam_width=5`) enforcing table-column validity, preventing grammar violations and unreferenced column hallucinations.
 
-- **Fail-Closed SQL Validation & Safety Gate (`src/validation/`):**
-  - SQLGlot MySQL AST inspection enforcing read-only single-statement `SELECT` operations.
-  - Forbids multi-statement queries, DML/DDL mutations (`INSERT`, `UPDATE`, `DELETE`, `DROP`), `INTO OUTFILE`, locking clauses, and session variables.
-
-- **Audited, Least-Privilege MySQL Execution (`src/database/`):**
-  - Requires both `ValidationResult.is_valid == True` and caller confirmation (`approved=True`).
-  - Connects strictly through a non-root read-only user (`MYSQL_EXEC_USER`), enforces `SET SESSION TRANSACTION READ ONLY`, applies `MAX_EXECUTION_TIME` timeouts, and truncates row counts safely via `fetchmany(max_rows + 1)`.
+- **Fail-Closed SQL Validation & Sandboxed MySQL Execution (`src/validation/`, `src/database/`):**
+  - SQLGlot MySQL AST inspection enforces read-only single-statement `SELECT` operations (blocking mutations, multi-statements, `INTO OUTFILE`, locking clauses, and session variables).
+  - `SQLExecutor` requires `ValidationResult.is_valid == True` and `approved=True`, connects strictly as non-root `MYSQL_EXEC_USER`, enforces `SET SESSION TRANSACTION READ ONLY`, applies query timeouts, and truncates safely via `fetchmany(max_rows + 1)`.
 
 - **Non-Technical Studio UI (`frontend/`):**
-  - Single-step conversational query composer ("Ask Database"), schema explorer with auto-expanded table cards, and collapsible "View Generated SQL" accordion.
+  - Single-step conversational query composer ("Ask Database"), schema explorer, collapsible "View Generated SQL" accordion, calm amber `ClarificationCard` for `<UNK>` phrases, and an unobtrusive `applied_rewrites` strip.
 
 ---
 
@@ -43,29 +45,53 @@ An end-to-end Natural Language to SQL (NL2SQL) translation, safety validation, a
 ```text
 Natural Language Question + Database Schema
   │
-  ▼  1. Scope Gate (src/validation/scope_gate.py)
-     • Rejects out-of-schema entities (instructors, salaries) with friendly explanation
+  ▼  1. QueryScopeGate (src/validation/scope_gate.py)
+     • Rejects OUT_OF_SCHEMA / UNSUPPORTED_CONSTRUCT -> stage_reached="rejected"
   │
-  ▼  2. Slot Extraction & Operator Normalization (src/data/slot_filling.py)
-     • Normalizes symbolic operators (">=" -> "greater than or equal to")
-     • Masks literals into typed tokens (<NUM_0>, <STR_0>)
+  ▼  2. LiteralSlotExtractor (src/data/slot_filling.py)
+     • Masks quoted strings, entities, and "Semester 5" -> <STR_i>; numbers -> <NUM_i>
   │
-  ▼  3. Neural Seq2Seq Translation (src/models/ + src/inference/)
-     • 2-layer BiGRU Encoder + Bahdanau Attention + 2-layer GRU Decoder
-     • Constrained schema beam search decoding (beam_width=5)
+  ▼  3. normalize_comparison_operators() (src/data/tokenizer.py)
+     • Maps symbols (e.g., ">=") -> canonical English ("greater than or equal to")
   │
-  ▼  4. Slot Re-hydration & AST Validation (src/validation/validator.py)
-     • Replaces slot tokens with concrete literal values
-     • SQLGlot MySQL AST parse + read-only safety + table/column verification
+  ▼  4. ComparisonPhrasebook (src/data/phrasebook.py) — question-only
+     • Applies enabled active rules (42 enabled / 45 stored, max 200; "up to" LIMIT-guarded)
   │
-  ▼  5. Gated Execution (src/database/executor.py)
-     • Connects as dedicated read-only user (nl2sql_exec)
-     • Executes read-only query and returns structured records
+  ▼  5. Ad-Hoc Clarification Resolutions (src/data/clarification.py)
+     • Applies user-confirmed choices (source="user_clarification")
+  │
+  ▼  6. Schema Concatenation, Tokenization & Post-<SEP> <UNK> Detection
+     • Frozen src_vocab (319 tokens)
+     • <UNK> before <NUM_i> (direct or via "of"/"than"/"to"/"from")
+       -> PAUSE: stage_reached="needs_clarification" (no decoding)
+  │
+  ▼  7. ConstrainedSchemaDecoder (beam_width=5) + Re-hydration + SQLValidator
+     • Generates SQL, restores <NUM_i>/<STR_i>, validates read-only AST & schema
+  │
+  ▼  8. PendingReviewQueue (FastAPI POST /api/generate -> pending_review.json, gitignored)
+     • Writes only in the route layer when stage_reached is "execution_pending" or "validation"
+     • Records applied non-skipped user clarifications (not run by scripts/run_inference.py)
+  │
+  ▼  9. Gated MySQL Execution (separate POST /api/execute call -> src/database/executor.py)
+     • Executes as read-only user (nl2sql_exec) and returns structured records
 ```
 
 ---
 
-## 3. Technology Stack
+## 3. API & Frontend Clarification Summary
+
+- **`POST /api/generate` (`src/api/schemas.py`, `src/api/routes.py`):**
+  - Optional request fields: `enable_clarification` (default `true`), `clarification_resolutions` (`[{ phrase, operator, skip }]`). Invalid phrases or operators return HTTP `400` / `422`.
+  - Response `stage_reached` values: `"execution_pending"`, `"validation"`, `"rejected"`, `"needs_clarification"`, `"error"`.
+  - Additional response fields: `clarification` (`message` + `candidates` with `phrase`, `slot_token`, `display_value`, `token_positions`, `options`), `applied_rewrites` (`source`: `"phrasebook"` or `"user_clarification"`), `slot_map`, and `masked_question`.
+  - When `stage_reached="needs_clarification"`, `generated_sql` is `null`, `can_execute` is `false`, and `error` is `null`.
+- **Frontend (`frontend/src/components/ClarificationCard.tsx`, `frontend/src/App.tsx`):**
+  - Single-candidate prompts submit immediately on operator click or `"Not a comparison — run anyway"` (`skip: true`). Multi-candidate prompts track selections per phrase and enable `"Apply & Run Query"` once every candidate is chosen.
+  - Includes `"Cancel / Edit question"` (refocusing the input), disables buttons during retries, clears stale clarification state on new questions, auto-executes valid resolved SQL into `ResultsTable`, and displays a compact `applied_rewrites` strip when rewrites occurred.
+
+---
+
+## 4. Technology Stack
 
 - **Backend / Machine Learning:** Python 3.11+, PyTorch `>=2.0`, SQLGlot `>=23.0`, FastAPI `>=0.110`, Uvicorn `>=0.28`, Pydantic `>=2.0`, PyMySQL `>=1.1`, Cryptography `>=41.0`.
 - **Frontend:** React 18, TypeScript 5.7, Vite 6, Vitest 3 (`@testing-library/react`, `jsdom`).
@@ -73,7 +99,7 @@ Natural Language Question + Database Schema
 
 ---
 
-## 4. Repository Structure
+## 5. Repository Structure
 
 ```text
 ├── README.md                                  # Project overview and system documentation
@@ -81,10 +107,15 @@ Natural Language Question + Database Schema
 ├── run_server.py                              # FastAPI backend entrypoint script
 ├── nl2sql_student_db.sql                      # MySQL schema and seed data
 ├── .env.example                               # Backend & MySQL configuration template
-├── .gitignore                                 # Git exclusion rules
+├── .gitignore                                 # Git exclusion rules (ignores pending_review.json)
+├── docs/
+│   └── PHRASEBOOK_PLAYBOOK.md                 # Operations, CLI, and retraining/retirement playbook
 ├── src/                                       # Core application & ML packages
 │   ├── api/                                   # FastAPI app, route handlers, Pydantic schemas
-│   ├── data/                                  # Tokenizer, vocabulary, dataset collator, slot filling, hygiene gate
+│   ├── data/                                  # Tokenizer, vocabulary, slot filling, hygiene gate,
+│   │   ├── phrasebook.py                      #   capped ComparisonPhrasebook & AppliedRewrite
+│   │   ├── clarification.py                   #   <UNK> comparison detector & ad-hoc resolver
+│   │   └── pending_review.py                  #   thread-safe PendingReviewQueue
 │   ├── database/                              # MySQL connection, schema inspector, read-only executor
 │   ├── evaluation/                            # ASTComparator & ExecutionComparator
 │   ├── inference/                             # NL2SQLInferencePipeline & ConstrainedSchemaDecoder
@@ -93,6 +124,8 @@ Natural Language Question + Database Schema
 │   ├── training/                              # Trainer with EM checkpoint selection and early stopping
 │   └── validation/                            # SQLValidator, QueryScopeGate, ValidationResult
 ├── scripts/                                   # Core CLI tools
+│   ├── eval_comparison_phrasing.py            # Frozen 50-question comparison-phrasing evaluator
+│   ├── manage_phrasebook.py                   # Phrasebook review/promote/toggle CLI
 │   ├── generate_dataset.py                    # Dataset generator & catalog builder
 │   ├── phase3_catalog.py                      # Multi-population template catalog
 │   ├── run_benchmark.py                       # Benchmark evaluation harness
@@ -102,29 +135,36 @@ Natural Language Question + Database Schema
 │   ├── validate_dataset.py                    # Dataset split & AST integrity verification
 │   ├── verify_execution.py                    # End-to-end pipeline verification CLI
 │   └── verify_mysql.py                        # MySQL connectivity & schema inspector CLI
-├── tests/                                     # Comprehensive backend unit & integration tests
+├── tests/                                     # Backend unit & integration tests (incl. phrasebook/clarification)
+│   ├── test_clarification.py                  # Detector, resolver, queue, CLI, and API clarification tests
+│   └── test_phrasebook.py                     # Active phrasebook safety, guard, and cap tests
 ├── frontend/                                  # React + TypeScript + Vite frontend
 │   ├── .env.example
 │   ├── index.html
 │   ├── package.json
 │   ├── vite.config.ts
-│   └── src/                                   # Studio components, API client, styles, Vitest tests
-├── data/                                      # Official dataset splits & candidate files
+│   └── src/
+│       ├── components/ClarificationCard.tsx   # Accessible clarification prompt component
+│       └── __tests__/ClarificationCard.test.tsx
+├── data/                                      # Dataset splits, phrasebook, and frozen benchmarks
 │   ├── benchmark_eval.jsonl                   # Independent frozen benchmark (80 queries)
 │   ├── test.jsonl                             # Held-out test split (45 queries)
 │   ├── train.jsonl                            # Baseline training split (210 queries)
 │   ├── validation.jsonl                       # Held-out validation split (45 queries)
-│   └── candidates/                            # Phase 3 training & validation datasets
+│   ├── benchmarks/                            # Frozen comparison-phrasing eval & saved snapshots
+│   ├── candidates/                            # Phase 3 train/val/test splits, manifest & Phase 2 clean artifacts
+│   └── phrasebook/
+│       └── active_phrasebook.json             # Curated active rules (45 entries: 42 enabled, 3 disabled)
 └── checkpoints/                               # Model checkpoints & metrics
     └── candidates/
         ├── phase3_best.pt                     # Phase 3 model (2-layer BiGRU, slot filling)
-        ├── phase3_eval_metrics.json           # Phase 3 evaluation metrics
+        ├── phase3_eval_metrics.json           # Phase 3 evaluation metrics artifact
         └── phase2_clean_best.pt               # Phase 2 baseline model
 ```
 
 ---
 
-## 5. Prerequisites & Setup
+## 6. Prerequisites & Setup
 
 ### 1. Python Environment
 ```bash
@@ -171,7 +211,7 @@ npm run build
 
 ---
 
-## 6. Running the Application
+## 7. Running the Application
 
 ### Start Backend API Server
 ```bash
@@ -189,13 +229,13 @@ Open `http://127.0.0.1:5173`.
 
 ---
 
-## 7. Model Checkpoints & Evaluation Results
+## 8. Model Checkpoints & Evaluation Results
 
 All checkpoints are self-contained with embedded vocabulary, model hyperparameters, and architecture configuration.
 
 ### Performance Summary (Clean Retrained `phase3_best.pt`)
 
-Evaluated on live MySQL 8.0 (`nl2sql_student_db`) with `decoding_mode="schema_aware"`, `beam_width=5`, and `length_penalty_alpha=0.6` (see `DIAGNOSTIC_ACCURACY_REPORT_PHASE3.md` for the full paired comparison against the legacy tagged checkpoint).
+Evaluated on live MySQL 8.0 (`nl2sql_student_db`) with `decoding_mode="schema_aware"`, `beam_width=5`, and `length_penalty_alpha=0.6`.
 
 | Split / Benchmark | Total Queries | Execution Accuracy | Exact Match (EM) | SQL Syntax Validity | Schema Compatibility |
 | :--- | :---: | :---: | :---: | :---: | :---: |
@@ -212,9 +252,21 @@ Evaluated on live MySQL 8.0 (`nl2sql_student_db`) with `decoding_mode="schema_aw
 - **Safety & Validity (all 445 evaluated queries):** **0** syntax errors, **0** schema hallucinations, **0** literal mismatches.
 - **Vocabulary & Dataset Hygiene:** `src_vocab = 319`, `tgt_vocab = 71`; `DatasetHygieneGate` enforced with **0** violations across all **2,400** Phase 3 records (`1,800` train / `300` val / `300` test).
 
+### Comparison Phrasing & Phrasebook Benchmark (`N=50`, Live MySQL 8.0.43)
+
+Evaluated with `scripts/eval_comparison_phrasing.py` (`beam_width=5`, `max_length=60`, `enable_clarification=False` for raw scoring). See [`docs/PHRASEBOOK_PLAYBOOK.md`](docs/PHRASEBOOK_PLAYBOOK.md) for full operational details.
+
+| Run | Control EM / Op | Synonyms EM / Op | UNK Cand EM / Op (`UNK>0`) | Traps EM / Op | Overall EM | Overall Exec | Overall OpMatch |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| Baseline (`comparison_phrasing_baseline.json`) | `4/10` / `10/10` | `6/20` / `16/20` | `1/10` / `4/10` (`9`) | `5/10` / `10/10` | `16/50` (32.0%) | `16/50` (32.0%) | `40/50` (80.0%) |
+| **Tuned ON (`comparison_phrasing_phase2_tuned.json`)** | `4/10` / `10/10` | **`6/20` / `20/20`** | `1/10` / `4/10` (`9`) | `5/10` / `10/10` | **`16/50` (32.0%)** | **`16/50` (32.0%)** | **`44/50` (88.0%)** |
+
+- **`phase3_test.jsonl` (N=300) tuned regression check** (recorded in `docs/PHRASEBOOK_PLAYBOOK.md`): `EM 173/300 (57.7%)`, `EX 182/300 (60.7%)`, `OpMatch 280/300 (93.3%)` — 56/300 rewritten, **`+0/-0`** across all metrics.
+- Note: `OpMatch` measures comparison-operator accuracy only; overall `EM`/`Exec` on the 50-question benchmark remains `16/50` due to `SELECT` projection mismatches (e.g., `COUNT(*)` or explicit columns vs `SELECT *`).
+
 ---
 
-## 8. CLI Commands & Workflows
+## 9. CLI Commands & Workflows
 
 ### Standalone Inference
 ```bash
@@ -228,6 +280,22 @@ python scripts/run_inference.py \
 python scripts/run_benchmark.py \
   --checkpoint checkpoints/candidates/phase3_best.pt \
   --benchmark-file data/benchmark_eval.jsonl
+
+# Frozen comparison-phrasing benchmark (OFF vs ON)
+python scripts/eval_comparison_phrasing.py --no-phrasebook --output data/benchmarks/eval_off.json
+python scripts/eval_comparison_phrasing.py --output data/benchmarks/eval_on.json
+```
+
+### Phrasebook Operations (`scripts/manage_phrasebook.py`)
+`data/phrasebook/pending_review.json` is gitignored so user-submitted sample queries stay out of Git. Full workflow and retraining/retirement steps are documented in [`docs/PHRASEBOOK_PLAYBOOK.md`](docs/PHRASEBOOK_PLAYBOOK.md).
+
+```bash
+python scripts/manage_phrasebook.py list
+python scripts/manage_phrasebook.py stats
+python scripts/manage_phrasebook.py approve --phrase "upwards of" --operator ">="
+python scripts/manage_phrasebook.py reject  --phrase "upwards of" --operator ">"
+python scripts/manage_phrasebook.py disable --phrase "at least"
+python scripts/manage_phrasebook.py enable  --phrase "at least"
 ```
 
 ### Model Training
@@ -247,13 +315,15 @@ python scripts/train.py \
 ```
 
 ### Full Automated Test Verification
+Verified counts recorded in [`docs/PHRASEBOOK_PLAYBOOK.md`](docs/PHRASEBOOK_PLAYBOOK.md):
+
 ```bash
-# Run backend test suite (83 tests passing)
+# Backend test suite (100 tests passing)
 python -m unittest discover -s tests -v
 
-# Run frontend test suite
-npm --prefix frontend test
-
-# Run frontend production build
-npm --prefix frontend run build
+# Frontend TypeScript check, test suite (46 tests passing), and production build
+cd frontend
+npx tsc --noEmit
+npm test
+npm run build
 ```
